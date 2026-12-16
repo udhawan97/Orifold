@@ -250,18 +250,12 @@ struct ContentView: View {
         )
     }
 
-    // Undo/Redo availability drives the toolbar buttons off the view model's own undo manager
-    // (the one every edit registers on), and reads `structureRevision` so the buttons re-evaluate
-    // after AppKit-driven object-edit commits, which don't otherwise trigger a SwiftUI refresh —
-    // that gap is what left Undo/Redo stuck disabled after a move/resize/delete on the canvas.
     private var undoAvailable: Bool {
-        _ = viewModel.structureRevision
-        return viewModel.undoManager?.canUndo == true
+        viewModel.commandUndoManager?.canUndo == true
     }
 
     private var redoAvailable: Bool {
-        _ = viewModel.structureRevision
-        return viewModel.undoManager?.canRedo == true
+        viewModel.commandUndoManager?.canRedo == true
     }
 
     var body: some View {

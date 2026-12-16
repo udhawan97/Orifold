@@ -610,7 +610,33 @@ final class WorkspaceViewModel {
         document.workspace.documents.isEmpty && pageCount == 0 && selectedPageRefID == nil
     }
 
-    weak var undoManager: UndoManager?
+    weak var undoManager: UndoManager? {
+        didSet {
+            guard oldValue !== undoManager else { return }
+            undoObservation = nil
+            guard let manager = undoManager else { return }
+            // Observe the window's actual history transitions. Annotation edits can
+            // finish without rebuilding the PDF or changing the focused window.
+            let events: [Notification.Name] = [
+                .NSUndoManagerDidCloseUndoGroup, .NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange
+            ]
+            undoObservation = Publishers.MergeMany(events.map { NotificationCenter.default.publisher(for: $0) })
+                .sink { [weak self, weak manager] event in
+                    guard let manager, event.object as? UndoManager === manager else { return }
+                    self?.undoRevision &+= 1
+                }
+        }
+    }
+
+    @ObservationIgnored private var undoObservation: AnyCancellable?
+    private var undoRevision = 0
+
+    /// Keep toolbar and menu validation in sync for structural and in-place edits.
+    var commandUndoManager: UndoManager? {
+        _ = structureRevision
+        _ = undoRevision
+        return undoManager
+    }
 
     private let engine: PDFEngine
     private let processingEngine: PDFProcessingEngine
@@ -2900,12 +2926,9 @@ final class WorkspaceViewModel {
     // MARK: - Discard changes & close
 
     /// True once the document differs from how it was opened. Drives whether the
-    /// "Discard Changes & Close" escape hatch is offered. Reads `structureRevision` so it
-    /// re-evaluates after AppKit-driven commits (object move/resize/delete) that don't
-    /// otherwise trigger a SwiftUI refresh — the same gap the toolbar Undo button reads.
+    /// "Discard Changes & Close" escape hatch is offered.
     var hasUnsavedChanges: Bool {
-        _ = structureRevision
-        return undoManager?.canUndo == true
+        commandUndoManager?.canUndo == true
     }
 
     /// Rolls every piece of in-memory document state back to the `initialDocumentState`

@@ -8,6 +8,7 @@ This maintenance update focuses on document safety when you switch windows,
 rearrange pages or export a file. Orifold remains a beta for macOS 14 and later.
 
 - Editing a note, deleting it or undoing a change stays with the owning workspace.
+  Undo and Redo follow annotation changes without requiring a window switch.
   Tabbing to a form field clears the previous selection so Delete cannot
   remove a note you left behind.
 - Rich-text export stops if it would restore the old page order. Use PDF to keep

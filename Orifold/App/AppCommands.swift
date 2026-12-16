@@ -236,16 +236,9 @@ private struct UndoRedoCommandButtons: View {
 
     private var importInProgress: Bool { isImporting == true }
 
-    // Drive Undo/Redo from the view model's own undo manager — the one every edit registers on
-    // and that `performUndoCommand`/`performRedoCommand` actually operate on — NOT
-    // `@Environment(\.undoManager)`, which resolves to nil in the `.commands` scene and left the
-    // controls permanently disabled for object edits (their edit was registered and undoable, but
-    // the button never saw it). Reading `structureRevision` — bumped by every `rebuild()`,
-    // including AppKit-driven object commits that don't originate from a SwiftUI interaction —
-    // forces these buttons to re-evaluate their enabled state after such a commit.
+    // The commands scene can have a nil environment manager. Use the focused document's history.
     private var activeUndoManager: UndoManager? {
-        _ = viewModel?.structureRevision
-        return viewModel?.undoManager
+        viewModel?.commandUndoManager
     }
 
     private var undoTitle: String {
@@ -410,11 +403,8 @@ private struct DiscardCloseCommandButton: View {
     @FocusedValue(\.orifoldWorkspaceViewModel) private var viewModel
     var locale: Locale
 
-    // Read `structureRevision` (bumped by every edit's `rebuild()`) so this re-evaluates its
-    // enabled state, matching how the Undo command buttons stay in sync.
     private var hasChanges: Bool {
-        _ = viewModel?.structureRevision
-        return viewModel?.hasUnsavedChanges == true
+        viewModel?.hasUnsavedChanges == true
     }
 
     var body: some View {

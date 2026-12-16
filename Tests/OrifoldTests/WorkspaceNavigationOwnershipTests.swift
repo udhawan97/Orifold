@@ -1,5 +1,6 @@
 import AppKit
 import Crypto
+import Observation
 import X509
 import PDFKit
 import SwiftUI
@@ -227,6 +228,40 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         undo.undo()
         XCTAssertEqual(page.annotations.filter { $0.contents == "Fictional note" }.count, 1)
         XCTAssertTrue(secondNote.page?.annotations.contains { $0 === secondNote } == true)
+    }
+
+    func testAnnotationUndoAvailabilityRefreshesOnlyItsOwnWindow() throws {
+        let (vm, note, undo) = try makeWorkspace(type: .freeText)
+        let (other, _, otherUndo) = try makeWorkspace()
+        func observeHistory(_ model: WorkspaceViewModel) -> XCTestExpectation {
+            let changed = XCTestExpectation(description: "Refresh annotation history commands")
+            withObservationTracking {
+                _ = model.hasUnsavedChanges
+            } onChange: {
+                changed.fulfill()
+            }
+            return changed
+        }
+        let unrelated = observeHistory(other)
+        unrelated.isInverted = true
+        vm.selectedAnnotation = note
+        undo.beginUndoGrouping()
+        vm.deleteSelectedAnnotation()
+        // A menu read during the edit must refresh when the group actually closes.
+        let deleted = observeHistory(vm)
+        undo.endUndoGrouping()
+        XCTAssertEqual(XCTWaiter.wait(for: [deleted], timeout: 0.1), .completed)
+        XCTAssertTrue(vm.hasUnsavedChanges)
+        let undone = observeHistory(vm)
+        vm.performUndoCommand()
+        XCTAssertEqual(XCTWaiter.wait(for: [undone], timeout: 0.1), .completed)
+        XCTAssertTrue(undo.canRedo)
+        let redone = observeHistory(vm)
+        vm.performRedoCommand()
+        XCTAssertEqual(XCTWaiter.wait(for: [redone], timeout: 0.1), .completed)
+        XCTAssertTrue(undo.canUndo)
+        XCTAssertFalse(otherUndo.canUndo)
+        XCTAssertEqual(XCTWaiter.wait(for: [unrelated], timeout: 0.01), .completed)
     }
 
     func testTabToCheckboxThenDeleteLeavesPreviousPageNoteIntact() throws {
