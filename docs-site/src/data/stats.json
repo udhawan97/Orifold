@@ -1,8 +1,8 @@
 {
 	"version": "v0.12.3",
-	"tests": 1513,
+	"tests": 1516,
 	"files": 346,
-	"loc": "108,801",
+	"loc": "109,027",
 	"languages": 6,
 	"maxFilesPerImport": 50,
 	"entitlements": 4

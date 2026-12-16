@@ -2651,7 +2651,7 @@ final class WorkspaceViewModel {
     }
 
     func ownsAnnotation(_ annotation: PDFAnnotation) -> Bool {
-        guard let page = annotation.page,
+        guard annotation.type != "Popup", let page = annotation.page,
               BakeStamp.userAnnotations(on: page).contains(where: { $0 === annotation }) else { return false }
         return loadedPDFs.contains { _, pdf in
             (0..<pdf.pageCount).contains { pdf.page(at: $0) === page }
@@ -2660,11 +2660,13 @@ final class WorkspaceViewModel {
 
     /// PDFKit objects are replaced by replay and order undo. Only a persisted annotation
     /// identity together with a stable PageRef may cross that boundary in an undo closure.
-    private func annotationUndoTarget(for annotation: PDFAnnotation) -> AnnotationUndoTarget? {
-        guard !BakeStamp.isStamp(annotation), let page = annotation.page else { return nil }
+    private func annotationUndoTarget(for annotation: PDFAnnotation, deleting: Bool = false) -> AnnotationUndoTarget? {
+        guard annotation.type != "Popup", !BakeStamp.isStamp(annotation), let page = annotation.page else { return nil }
         for (member, pdf) in loadedPDFs {
             guard let localIndex = (0..<pdf.pageCount).first(where: { pdf.page(at: $0) === page }),
                   member.pageRefs.indices.contains(localIndex) else { continue }
+            // Refuse an ambiguous deletion before assigning metadata to the live note.
+            if deleting, case .ambiguous = linkedPopup(for: annotation, on: page) { return nil }
             let identity = annotation.value(forAnnotationKey: Self.annotationIdentityKey) as? String
                 ?? UUID().uuidString
             annotation.setValue(identity, forAnnotationKey: Self.annotationIdentityKey)
@@ -2691,7 +2693,7 @@ final class WorkspaceViewModel {
 
     func removeNoteComment(_ note: PDFNoteComment) {
         guard canPerformMutatingAction() else { return }
-        guard let target = annotationUndoTarget(for: note.annotation),
+        guard let target = annotationUndoTarget(for: note.annotation, deleting: true),
               let template = note.annotation.copy() as? PDFAnnotation else {
             showAnnotationUndoTargetMissing()
             return
@@ -2713,6 +2715,91 @@ final class WorkspaceViewModel {
         }
         copy.setValue(target.annotationID, forAnnotationKey: Self.annotationIdentityKey)
         return copy
+    }
+
+    private enum NotePopupLink {
+        case absent
+        case linked(PDFAnnotation)
+        case ambiguous
+    }
+
+    private func linkedPopup(for note: PDFAnnotation, on page: PDFPage) -> NotePopupLink {
+        guard note.type == "Text" else { return .absent }
+        let annotations = BakeStamp.userAnnotations(on: page)
+        let popups = annotations.filter { $0.type == "Popup" }
+        guard !popups.isEmpty else { return .absent }
+        let direct = popups.filter {
+            $0 === note.popup || ($0.value(forAnnotationKey: .parent) as? PDFAnnotation) === note
+        }
+        if let linked = direct.first {
+            guard direct.count == 1 else { return .ambiguous }
+            if let owner = linked.value(forAnnotationKey: .parent) as? PDFAnnotation, owner !== note {
+                return .ambiguous
+            }
+            return .linked(linked)
+        }
+        guard note.popup != nil else { return .absent }
+
+        // Imported notes can have a detached PDFKit popup and no live /Parent.
+        // Require a unique mapping to the original page and reciprocal PDF links.
+        // PDFKit normalizes sticky notes to 24 points, preserving the top left.
+        func matchesAnchor(_ bounds: CGRect) -> Bool {
+            bounds.minX == note.bounds.minX && bounds.maxY == note.bounds.maxY
+        }
+        var entries: CGPDFArrayRef?
+        guard annotations.filter({ $0.type == "Text" && matchesAnchor($0.bounds) }).count == 1,
+              let dictionary = page.pageRef?.dictionary,
+              CGPDFDictionaryGetArray(dictionary, "Annots", &entries), let entries else { return .ambiguous }
+
+        var original: CGPDFDictionaryRef?
+        var children: [CGPDFDictionaryRef] = []
+        for index in 0..<CGPDFArrayGetCount(entries) {
+            var item: CGPDFDictionaryRef?
+            var subtype: UnsafePointer<CChar>?
+            guard CGPDFArrayGetDictionary(entries, index, &item), let item,
+                  CGPDFDictionaryGetName(item, "Subtype", &subtype), let subtype else { continue }
+            switch String(cString: subtype) {
+            case "Text":
+                guard let bounds = Self.annotationRect(item), matchesAnchor(bounds) else { continue }
+                guard original == nil else { return .ambiguous }
+                original = item
+            case "Popup":
+                children.append(item)
+            default:
+                continue
+            }
+        }
+
+        // Some writers duplicate the note and popup in /Annots. In those files
+        // the reciprocal references point to the same underlying pair of objects.
+        var popup: CGPDFDictionaryRef?
+        var parent: CGPDFDictionaryRef?
+        var backLink: CGPDFDictionaryRef?
+        guard let original, CGPDFDictionaryGetDictionary(original, "Popup", &popup), let popup,
+              let bounds = Self.annotationRect(popup),
+              CGPDFDictionaryGetDictionary(popup, "Parent", &parent), let parent,
+              Self.annotationRect(parent) == Self.annotationRect(original),
+              CGPDFDictionaryGetDictionary(parent, "Popup", &backLink), backLink == popup else { return .ambiguous }
+
+        let raw = children.filter { Self.annotationRect($0) == bounds }
+        let live = popups.filter { $0.bounds == bounds }
+        var listedParent: CGPDFDictionaryRef?
+        guard raw.count == 1, let entry = raw.first,
+              CGPDFDictionaryGetDictionary(entry, "Parent", &listedParent), listedParent == parent,
+              live.count == 1, let linked = live.first,
+              linked.value(forAnnotationKey: .parent) == nil else { return .ambiguous }
+        return .linked(linked)
+    }
+
+    private static func annotationRect(_ dictionary: CGPDFDictionaryRef) -> CGRect? {
+        var array: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(dictionary, "Rect", &array), let array,
+              CGPDFArrayGetCount(array) == 4 else { return nil }
+        var coords = [CGPDFReal](repeating: 0, count: 4)
+        for index in coords.indices {
+            guard CGPDFArrayGetNumber(array, index, &coords[index]), coords[index].isFinite else { return nil }
+        }
+        return CGRect(x: coords[0], y: coords[1], width: coords[2] - coords[0], height: coords[3] - coords[1]).standardized
     }
 
     private func restoreAnnotationPresence(_ target: AnnotationUndoTarget, template: PDFAnnotation,
@@ -2750,6 +2837,20 @@ final class WorkspaceViewModel {
                 return
             }
             inverseTemplate = copy
+            switch linkedPopup(for: annotation, on: page) {
+            case .absent:
+                break
+            case .ambiguous:
+                showAnnotationUndoTargetMissing()
+                return
+            case .linked(let popup):
+                guard let savedPopup = popup.copy() as? PDFAnnotation else {
+                    showAnnotationUndoTargetMissing()
+                    return
+                }
+                copy.popup = savedPopup
+                page.removeAnnotation(popup)
+            }
             page.removeAnnotation(annotation)
             if let signature = deletionState?.signature {
                 document.workspace.signatures.removeAll { $0.id == signature.id }
@@ -5907,7 +6008,7 @@ final class WorkspaceViewModel {
             selectedAnnotation = nil
             return
         }
-        guard let target = annotationUndoTarget(for: ann) else {
+        guard let target = annotationUndoTarget(for: ann, deleting: true) else {
             showAnnotationUndoTargetMissing()
             return
         }

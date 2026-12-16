@@ -2387,7 +2387,8 @@ private struct InspectorMarkupView: View {
         for (member, pdf) in viewModel.loadedPDFs {
             for i in 0..<pdf.pageCount {
                 guard let page = pdf.page(at: i) else { continue }
-                for ann in BakeStamp.userAnnotations(on: page) {
+                // Popup annotations are the note's child, never an independent edit target.
+                for ann in BakeStamp.userAnnotations(on: page) where ann.type != "Popup" {
                     result.append((page, ann, member.displayName))
                 }
             }

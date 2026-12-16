@@ -173,9 +173,33 @@ private struct RecentsLifecycleModifier: ViewModifier {
 }
 
 struct ContentView: View {
-    var document: WorkspaceDocument
-    var fileURL: URL?
-    @State private var viewModel: WorkspaceViewModel
+    // SwiftUI constructs temporary View values on document changes. Only the
+    // installed session should initialize a model and register its save providers.
+    private final class Session: ObservableObject {
+        let model: WorkspaceViewModel
+
+        init(_ document: WorkspaceDocument) {
+            model = WorkspaceViewModel(document: document)
+        }
+    }
+
+    @StateObject private var session: Session
+    private let fileURL: URL?
+
+    init(document: WorkspaceDocument, fileURL: URL? = nil) {
+        _session = StateObject(wrappedValue: Session(document))
+        self.fileURL = fileURL
+    }
+
+    var body: some View {
+        WorkspaceContent(document: session.model.document, fileURL: fileURL, viewModel: session.model)
+    }
+}
+
+private struct WorkspaceContent: View {
+    let document: WorkspaceDocument
+    let fileURL: URL?
+    @Bindable var viewModel: WorkspaceViewModel
     @State private var showInspector = false
     @State private var inspectorTab: InspectorView.Tab = .info
     @State private var showTOC = false
@@ -215,12 +239,6 @@ struct ContentView: View {
     }
 
     @State private var didSeedResumePage = false
-
-    init(document: WorkspaceDocument, fileURL: URL? = nil) {
-        self.document = document
-        self.fileURL = fileURL
-        _viewModel = State(initialValue: WorkspaceViewModel(document: document))
-    }
 
     private func recordRecentOpenIfNeeded() {
         guard let fileURL, !viewModel.memberDocuments.isEmpty else { return }

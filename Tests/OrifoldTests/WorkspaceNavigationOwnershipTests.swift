@@ -230,6 +230,110 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         XCTAssertTrue(secondNote.page?.annotations.contains { $0 === secondNote } == true)
     }
 
+    func testRecreatingContentViewDoesNotReplaceLiveSaveProviders() throws {
+        let (vm, note, undo) = try makeWorkspace(type: .freeText, serializeNote: true)
+        vm.selectedAnnotation = note
+        undo.beginUndoGrouping()
+        vm.deleteSelectedAnnotation()
+        undo.endUndoGrouping()
+        // A document update can construct a new View value without installing its state.
+        let reconciling = ContentView(document: vm.document)
+        try withExtendedLifetime(reconciling) {
+            let snapshot = try vm.document.snapshot(contentType: .pdf)
+            let data = try XCTUnwrap(snapshot.memberPDFData.values.first)
+            let pdf = try XCTUnwrap(PDFDocument(data: data))
+            XCTAssertTrue(try XCTUnwrap(pdf.page(at: 0)).annotations.isEmpty)
+        }
+        undo.undo()
+        let nextView = ContentView(document: vm.document)
+        try withExtendedLifetime(nextView) {
+            let snapshot = try vm.document.snapshot(contentType: .pdf)
+            let data = try XCTUnwrap(snapshot.memberPDFData.values.first)
+            let pdf = try XCTUnwrap(PDFDocument(data: data))
+            XCTAssertTrue(try XCTUnwrap(pdf.page(at: 0)).annotations.contains { $0.contents == "Fictional note" })
+        }
+    }
+
+    func testImportedStickyNoteAndItsPopupStayDeletedAcrossSaveAndExport() throws {
+        let pdf = PDFDocument()
+        let page = PDFPage()
+        pdf.insert(page, at: 0)
+        for (x, body) in [(60, "First note"), (245, "Keep me")] {
+            let note = PDFAnnotation(bounds: CGRect(x: x, y: 220, width: 30, height: 30), forType: .text, withProperties: nil)
+            note.contents = body
+            page.addAnnotation(note)
+        }
+        let wrapper = FileWrapper(regularFileWithContents: try XCTUnwrap(PDFSerializer.data(from: pdf)))
+        let doc = try WorkspaceDocument(testingFile: wrapper, contentType: .pdf)
+        let vm = WorkspaceViewModel(document: doc)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        vm.undoManager = undo
+        let loaded = try XCTUnwrap(vm.loadedPDFs.first?.1.page(at: 0))
+        let target = try XCTUnwrap(loaded.annotations.first { $0.type == "Text" && $0.contents == "First note" })
+        XCTAssertEqual(loaded.annotations.filter { $0.type == "Popup" }.count, 2)
+        vm.selectedAnnotation = target
+        undo.beginUndoGrouping()
+        vm.deleteSelectedAnnotation()
+        undo.endUndoGrouping()
+        XCTAssertEqual(loaded.annotations.filter { $0.type == "Popup" }.count, 1)
+        let firstSave = try doc.savedFileWrapper(from: doc.snapshot(contentType: .pdf))
+        let firstReopen = WorkspaceViewModel(document: try WorkspaceDocument(testingFile: firstSave, contentType: .pdf))
+        let firstPage = try XCTUnwrap(firstReopen.loadedPDFs.first?.1.page(at: 0))
+        XCTAssertFalse(firstPage.annotations.contains { $0.contents == "First note" })
+        XCTAssertEqual(firstPage.annotations.filter { $0.type == "Popup" }.count, 1)
+        undo.undo()
+        XCTAssertEqual(loaded.annotations.filter { $0.type == "Popup" }.count, 2)
+        undo.redo()
+        let saved = try doc.savedFileWrapper(from: doc.snapshot(contentType: .pdf))
+        let reopened = WorkspaceViewModel(document: try WorkspaceDocument(testingFile: saved, contentType: .pdf))
+        let exported = try XCTUnwrap(PDFDocument(data: vm.dataForPDFExport()))
+        for current in [loaded, try XCTUnwrap(reopened.loadedPDFs.first?.1.page(at: 0)), try XCTUnwrap(exported.page(at: 0))] {
+            XCTAssertFalse(current.annotations.contains { $0.contents == "First note" })
+            XCTAssertEqual(current.annotations.filter { $0.type == "Popup" }.count, 1)
+            XCTAssertEqual(current.annotations.filter { $0.type == "Text" && $0.contents == "Keep me" }.count, 1)
+        }
+    }
+
+    func testAmbiguousOrMissingPopupNeverDeletesAnotherNotesContent() throws {
+        let pdf = PDFDocument()
+        let page = PDFPage()
+        pdf.insert(page, at: 0)
+        let shared = CGRect(x: 300, y: 300, width: 100, height: 80)
+        for x in [50, 150] {
+            let note = PDFAnnotation(bounds: CGRect(x: x, y: 220, width: 30, height: 30), forType: .text, withProperties: nil)
+            note.contents = "Note \(x)"
+            note.popup = PDFAnnotation(bounds: shared, forType: .popup, withProperties: nil)
+            page.addAnnotation(note)
+        }
+        let wrapper = FileWrapper(regularFileWithContents: try XCTUnwrap(PDFSerializer.data(from: pdf)))
+        let doc = try WorkspaceDocument(testingFile: wrapper, contentType: .pdf)
+        let vm = WorkspaceViewModel(document: doc)
+        let undo = UndoManager()
+        vm.undoManager = undo
+        let live = try XCTUnwrap(vm.loadedPDFs.first?.1.page(at: 0))
+        let popups = live.annotations.filter { $0.type == "Popup" }
+        XCTAssertEqual(popups.count, 2)
+        let first = try XCTUnwrap(popups.first)
+        let last = try XCTUnwrap(popups.last)
+        XCTAssertEqual(first.bounds, last.bounds)
+        let target = try XCTUnwrap(live.annotations.first { $0.type == "Text" })
+        XCTAssertFalse(vm.ownsAnnotation(first))
+        let contents = last.contents
+        let key = PDFAnnotationKey(rawValue: "/OrifoldAnnotationID")
+        let identity = target.value(forAnnotationKey: key) as? String
+        for removeFirst in [false, true] {
+            if removeFirst { live.removeAnnotation(first) }
+            vm.selectedAnnotation = target
+            vm.deleteSelectedAnnotation()
+            XCTAssertEqual(target.value(forAnnotationKey: key) as? String, identity)
+            XCTAssertTrue(live.annotations.contains { $0 === target })
+            XCTAssertTrue(live.annotations.contains { $0 === last })
+            XCTAssertEqual(last.contents, contents)
+            XCTAssertFalse(undo.canUndo)
+        }
+    }
+
     func testAnnotationUndoAvailabilityRefreshesOnlyItsOwnWindow() throws {
         let (vm, note, undo) = try makeWorkspace(type: .freeText)
         let (other, _, otherUndo) = try makeWorkspace()
@@ -439,14 +543,10 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         return view.subviews.lazy.compactMap { self.descendant(type, in: $0) }.first
     }
 
-    private func makeWorkspace(type: PDFAnnotationSubtype = .text) throws -> (WorkspaceViewModel, PDFAnnotation, UndoManager) {
+    private func makeWorkspace(type: PDFAnnotationSubtype = .text, serializeNote: Bool = false) throws -> (WorkspaceViewModel, PDFAnnotation, UndoManager) {
         let pdf = PDFDocument()
         pdf.insert(PDFPage(), at: 0)
         pdf.insert(PDFPage(), at: 1)
-        let wrapper = FileWrapper(regularFileWithContents: try XCTUnwrap(PDFSerializer.data(from: pdf)))
-        let document = try WorkspaceDocument(testingFile: wrapper, contentType: .pdf)
-        let viewModel = WorkspaceViewModel(document: document)
-        let page = try XCTUnwrap(viewModel.loadedPDFs.first?.1.page(at: 0))
         let note = PDFAnnotation(bounds: CGRect(x: 20, y: 20, width: 24, height: 24),
                                  forType: type, withProperties: nil)
         note.contents = "Fictional note"
@@ -456,10 +556,16 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
             note.fontColor = .black
             note.color = .clear
         }
-        page.addAnnotation(note)
+        if serializeNote { pdf.page(at: 0)?.addAnnotation(note) }
+        let wrapper = FileWrapper(regularFileWithContents: try XCTUnwrap(PDFSerializer.data(from: pdf)))
+        let document = try WorkspaceDocument(testingFile: wrapper, contentType: .pdf)
+        let viewModel = WorkspaceViewModel(document: document)
+        let page = try XCTUnwrap(viewModel.loadedPDFs.first?.1.page(at: 0))
+        if !serializeNote { page.addAnnotation(note) }
+        let liveNote = try XCTUnwrap(page.annotations.first { $0.type == note.type })
         let undo = UndoManager()
         undo.groupsByEvent = false
         viewModel.undoManager = undo
-        return (viewModel, note, undo)
+        return (viewModel, liveNote, undo)
     }
 }

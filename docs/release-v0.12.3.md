@@ -11,6 +11,9 @@ rearrange pages or export a file. Orifold remains a beta for macOS 14 and later.
   Undo and Redo follow annotation changes without requiring a window switch.
   Tabbing to a form field clears the previous selection so Delete cannot
   remove a note you left behind.
+- Saving keeps deleted notes out of the reopened PDF. Deleting a sticky note
+  also removes its linked popup. If the link is ambiguous, Orifold stops the
+  deletion. For sensitive information, use redaction and check a separate copy.
 - Rich-text export stops if it would restore the old page order. Use PDF to keep
   the visible order, or undo the move before exporting to the original format.
 - Deleting a page and duplicating another no longer puts the original source
