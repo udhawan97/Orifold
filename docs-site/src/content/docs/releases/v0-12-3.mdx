@@ -7,7 +7,9 @@ description: Safeguards for annotations in two windows, reordered source files a
 
 Open two documents side by side. Editing or deleting a note should affect only
 the window that owns it. After a page move, Undo follows that note on its
-current page. The inspector and editor use the selected app language.
+current page. Pressing Tab to reach a form field clears the previous selection.
+The inspector translates six common annotation types. Other types can still
+show their PDF names.
 
 ## Saving a rearranged document
 
@@ -15,7 +17,8 @@ If you move page three to the front, a rich-text conversion could recreate the
 original order. Orifold now stops that conversion. [Export a PDF](/Orifold/export/export-save/)
 to preserve the visible order, or undo the change to recover source export.
 Deleting a page and duplicating another can restore the original page count.
-An editable save now keeps the deleted source out of that file.
+An editable save now keeps the deleted source out of that file. Orifold stops
+export to the original format if it would silently discard your formatting.
 
 ## When a move stops
 

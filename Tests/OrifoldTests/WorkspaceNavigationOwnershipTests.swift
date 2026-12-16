@@ -2,6 +2,7 @@ import AppKit
 import Crypto
 import X509
 import PDFKit
+import SwiftUI
 import XCTest
 @testable import Orifold
 
@@ -226,6 +227,42 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         undo.undo()
         XCTAssertEqual(page.annotations.filter { $0.contents == "Fictional note" }.count, 1)
         XCTAssertTrue(secondNote.page?.annotations.contains { $0 === secondNote } == true)
+    }
+
+    func testTabToCheckboxThenDeleteLeavesPreviousPageNoteIntact() throws {
+        let (vm, note, _) = try makeWorkspace()
+        let page = try XCTUnwrap(note.page)
+        let second = try XCTUnwrap(vm.loadedPDFs.first?.1.page(at: 1))
+        let checkbox = PDFAnnotation(bounds: NSRect(x: 24, y: 50, width: 20, height: 20),
+                                     forType: .widget, withProperties: nil)
+        checkbox.widgetFieldType = .button
+        checkbox.widgetControlType = .checkBoxControl
+        checkbox.fieldName = "Fictional consent"
+        second.addAnnotation(checkbox)
+        vm.formSummary = PDFFormSupport.scan(documents: vm.loadedPDFs, pageOrder: vm.document.workspace.pageOrder)
+        XCTAssertTrue(vm.hasFillableFormFields)
+        let host = NSHostingView(rootView: PDFViewRepresentable(viewModel: vm))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 640),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let canvas = try XCTUnwrap(descendant(OrifoldPDFView.self, in: host))
+        func press(_ code: UInt16, _ text: String) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code
+            ))
+            canvas.keyDown(with: event)
+        }
+        NotificationCenter.default.postWorkspaceCommand(.orifoldJumpToAnnotation, to: vm, payload: note)
+        XCTAssertTrue(vm.selectedAnnotation === note)
+        XCTAssertTrue(window.firstResponder === canvas)
+        try press(48, "\t")
+        XCTAssertEqual(vm.selectedFormFieldIndex, 0)
+        XCTAssertNil(vm.selectedAnnotation)
+        try press(51, "\u{7f}")
+        XCTAssertTrue(page.annotations.contains { $0 === note })
+        XCTAssertTrue(second.annotations.contains { $0 === checkbox })
     }
 
     func testSelectedNoteDeletionUndoAndRedoResolveCurrentPageAfterEachStructuralRestore() throws {

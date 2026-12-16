@@ -122,16 +122,43 @@ final class SourceDocumentRoundTripTests: XCTestCase {
             }
             undo.endUndoGrouping()
             XCTAssertEqual(viewModel.document.workspace.pageOrder.count, refs.count - 1)
+            assertSourceLayoutRefusal(viewModel)
             undo.undo()
             XCTAssertEqual(try viewModel.dataForWorkspaceExport(as: .text), source)
             undo.redo()
+            assertSourceLayoutRefusal(viewModel)
             let survivor = try XCTUnwrap(viewModel.document.workspace.pageOrder.first)
             undo.beginUndoGrouping()
             viewModel.duplicatePages([survivor])
             undo.endUndoGrouping()
             XCTAssertEqual(viewModel.document.workspace.pageOrder.count, refs.count)
+            assertSourceLayoutRefusal(viewModel)
             let reopened = try savedReopen(viewModel)
             XCTAssertTrue(reopened.document.sourcePayloads.isEmpty, "Deleted source survived, bulk=\(bulk)")
+            assertSourceLayoutRefusal(reopened)
+        }
+    }
+
+    func testDeletingMarkdownPageDoesNotSilentlyFlattenSourceExport() throws {
+        let source = Data((0..<160).map { "**Fictional row \($0)**" }.joined(separator: "\n\n").utf8)
+        for bulk in [false, true] {
+            let vm = try makeViewModel(data: source, contentType: .markdown, filename: "fiction.md")
+            XCTAssertGreaterThan(vm.document.workspace.pageOrder.count, 1)
+            let ref = try XCTUnwrap(vm.document.workspace.pageOrder.last)
+            let undo = UndoManager()
+            undo.groupsByEvent = false
+            vm.undoManager = undo
+            undo.beginUndoGrouping()
+            if bulk { vm.deletePages([ref]) } else { vm.deletePage(ref) }
+            undo.endUndoGrouping()
+            XCTAssertThrowsError(try vm.dataForWorkspaceExport(as: .markdown))
+            undo.undo()
+            XCTAssertEqual(try vm.dataForWorkspaceExport(as: .markdown), source)
+            undo.redo()
+            XCTAssertThrowsError(try vm.dataForWorkspaceExport(as: .markdown))
+            let reopened = try savedReopen(vm)
+            XCTAssertTrue(reopened.document.sourcePayloads.isEmpty)
+            XCTAssertThrowsError(try reopened.dataForWorkspaceExport(as: .markdown))
         }
     }
 

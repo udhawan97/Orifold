@@ -604,7 +604,12 @@ struct PDFViewRepresentable: NSViewRepresentable {
         // Wire up delete key handler
         view.onDeleteKey = { [weak coordinator = context.coordinator] in
             guard let coordinator else { return }
-            let selection: CanvasInteractionSession.Selection = coordinator.viewModel.objectSelection == nil
+            let model = coordinator.viewModel
+            if model.objectSelection == nil && model.selectedStampDecorationID == nil {
+                guard let annotation = model.selectedAnnotation,
+                      !annotation.isPDFWidget, annotation.type != "Link" else { return }
+            }
+            let selection: CanvasInteractionSession.Selection = model.objectSelection == nil
                 ? .annotation
                 : .object
             coordinator.perform(coordinator.interactionSession.plan(for: .delete(selection: selection)))
@@ -1517,6 +1522,14 @@ struct PDFViewRepresentable: NSViewRepresentable {
                   let target = notification.userInfo?["payload"] as? PDFFormFieldNavigationTarget,
                   let pdfView,
                   let page = pdfView.document?.page(at: target.pageIndex) else { return }
+            // A checkbox hands keyboard focus back to the canvas. Delete must
+            // never act on the item that was selected before form navigation.
+            viewModel.selectedAnnotation = nil
+            viewModel.selectedStampDecorationID = nil
+            if viewModel.objectSelection != nil {
+                viewModel.clearObjectSelection()
+                refreshObjectOverlay()
+            }
             let destination = PDFDestination(page: page, at: CGPoint(x: target.bounds.midX, y: target.bounds.maxY))
             pdfView.go(to: destination)
             if target.fieldType != PDFAnnotationWidgetSubtype.button.rawValue {

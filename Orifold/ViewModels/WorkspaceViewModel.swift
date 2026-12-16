@@ -8500,8 +8500,11 @@ final class WorkspaceViewModel {
         // text/markdown/html) are at risk here — .pdf/.png/.jpeg always render from the
         // live PDF and never claimed to preserve a non-PDF original, so they proceed
         // unaffected (`sourceFormat(for:)` returns nil for them).
-        if sourceFormat(for: format) != nil {
+        if let target = sourceFormat(for: format) {
             for member in document.workspace.documents {
+                if member.discardedSourceFormat == target {
+                    throw ExportBuildError.pdfOnlyEditsCannotMap(memberName: member.displayName)
+                }
                 if let originDescription = fidelityDeclinedOriginDescription(for: member) {
                     throw ExportBuildError.originFormatHasNoSourcePayload(
                         memberName: member.displayName,
@@ -9965,9 +9968,7 @@ final class WorkspaceViewModel {
             clearObjectSelection()
         }
 
-        // The original source includes removed text even if a later duplicate restores
-        // the page count. Only the Undo snapshot may keep that source.
-        document.sourcePayloads.removeValue(forKey: ref.memberDocId)
+        discardSourceAfterPageRemoval(at: lookup.documentIndex)
         // Drop empty member
         if document.workspace.documents[lookup.documentIndex].pageRefs.isEmpty {
             loadedPDFs.remove(at: lookup.loadedIndex)
@@ -9994,6 +9995,15 @@ final class WorkspaceViewModel {
         PetBuddyHook.trigger(.delete)
     }
 
+    // Only Undo may keep removed text. Remember its format to prevent a silent
+    // fallback to flattened PDF text even after duplicating a page or reopening.
+    private func discardSourceAfterPageRemoval(at index: Int) {
+        let id = document.workspace.documents[index].id
+        if let format = document.sourcePayloads.removeValue(forKey: id)?.format {
+            document.workspace.documents[index].discardedSourceFormat = format
+        }
+    }
+
     func deletePages(_ refs: [PageRef]) {
         guard canPerformMutatingAction() else { return }
         let uniqueIDs = Set(refs.map(\.id))
@@ -10008,6 +10018,7 @@ final class WorkspaceViewModel {
             lookup.pdf.removePage(at: localIdx)
             document.workspace.pageOrder.removeAll { $0.id == ref.id }
             document.workspace.documents[lookup.documentIndex].pageRefs.removeAll { $0 == ref.id }
+            discardSourceAfterPageRemoval(at: lookup.documentIndex)
             document.workspace.pageEditStates.removeAll { $0.pageRefID == ref.id }
             document.workspace.objectEditStates.removeAll { $0.pageRefID == ref.id }
             clearCommentAnchors(forRemovedPageRefIDs: [ref.id])
@@ -10038,7 +10049,6 @@ final class WorkspaceViewModel {
         // frozen object-edit base still has the old indices, so it must move to the post-delete
         // bytes (members dropped entirely above already had their base removed).
         for memberID in Set(orderedRefs.map(\.memberDocId)) {
-            document.sourcePayloads.removeValue(forKey: memberID)
             guard realignCanonicalReplayBaseAfterStructuralChange(memberID: memberID) else {
                 restore(snapshot, registersInverse: false)
                 showEditWarning(.serializationFailed)
