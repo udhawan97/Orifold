@@ -376,7 +376,22 @@ enum PDFEditedPageRenderer {
         bounds.size.width = width
         bounds.size.height = height
         bounds.origin.y = topY - height
-        return bounds
+        guard let anchor = operation.sourceGlyphOrigin, operation.sourceLineBounds.count == 1,
+              operation.alignment == .left, !operation.isInsertion,
+              !operation.didManuallyReposition, !operation.didManuallyResizeWidth,
+              !operation.didManuallyResizeHeight, !operation.didManuallyChangeStyle,
+              !operation.didApplyMatchedGeometry, !trimmedReplacement.isEmpty,
+              sourcePage?.rotation == 0, let pageBounds,
+              let pen = layout.firstLineOrigin(in: bounds) else { return bounds }
+
+        // The source box includes hit padding and glyph bearings. Core Text lays out
+        // from a font-dependent ascent. Align pen to pen without moving the erase
+        // region or changing wrap width. Ignore implausible or off-page corrections.
+        let deltaX = anchor.x - pen.x
+        let deltaY = anchor.y - pen.y
+        guard abs(deltaX) < operation.fontSize, abs(deltaY) < operation.fontSize else { return bounds }
+        let aligned = bounds.offsetBy(dx: deltaX, dy: deltaY)
+        return pageBounds.contains(aligned) ? aligned : bounds
     }
 
     private static func maximumTextWidth(for operation: PDFTextEditOperation) -> CGFloat {
@@ -663,18 +678,28 @@ private struct ReplacementTextLayout {
         )
     }
 
-    func draw(in context: CGContext, bounds: CGRect) {
-        guard attributedString.length > 0, bounds.width > 0, bounds.height > 0 else { return }
-
+    private func frame(in bounds: CGRect) -> CTFrame {
         let path = CGMutablePath()
         path.addRect(bounds)
-        let frame = CTFramesetterCreateFrame(
+        return CTFramesetterCreateFrame(
             framesetter,
             CFRange(location: 0, length: attributedString.length),
             path,
             nil
         )
-        CTFrameDraw(frame, context)
+    }
+
+    func firstLineOrigin(in bounds: CGRect) -> CGPoint? {
+        let textFrame = frame(in: bounds)
+        guard CFArrayGetCount(CTFrameGetLines(textFrame)) > 0 else { return nil }
+        var relative = CGPoint.zero
+        CTFrameGetLineOrigins(textFrame, CFRange(location: 0, length: 1), &relative)
+        return CGPoint(x: bounds.minX + relative.x, y: bounds.minY + relative.y)
+    }
+
+    func draw(in context: CGContext, bounds: CGRect) {
+        guard attributedString.length > 0, bounds.width > 0, bounds.height > 0 else { return }
+        CTFrameDraw(frame(in: bounds), context)
     }
 }
 

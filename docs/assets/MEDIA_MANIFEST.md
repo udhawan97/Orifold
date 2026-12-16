@@ -1,6 +1,6 @@
 # Docs media capture manifest
 
-## Current workspace capture
+## Workspace capture from the 0.12.2 development cycle
 
 `workspace-v0-12-2.png` is an actual 2026-10-21 capture from source revision
 `f475df3b3136deb034d42f9854633cbc26a26ac6`, built with SwiftPM and launched in a
@@ -10,12 +10,11 @@ No user documents, private paths, notifications, or desktop content are present.
 The native capture was converted to a 1600 × 1176 PNG with palette optimization; no UI was
 composited or generated. It is mirrored in `docs/assets/screenshots/` and
 `docs-site/public/assets/screenshots/` and used by the README, landing page, and window guide.
-This proves that source-build state, not installed-release or complete workflow acceptance.
+The capture documents that source revision only.
 
 The remaining guide screenshots below are historical v0.8.1 captures. They are illustrative
 of those controls and must not be presented as current release proof. The signature workflow
-SVG is explicitly an illustration, not a capture. The landing page now uses the current
-workspace capture rather than a signature demo placeholder.
+SVG is an illustration. The landing page uses the workspace capture above.
 
 ## Historical capture record
 

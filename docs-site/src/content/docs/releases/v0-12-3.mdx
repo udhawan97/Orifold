@@ -1,0 +1,70 @@
+---
+title: "v0.12.3 — Keep edits with the right document"
+description: More precise inline edits, clearer signature checks and safer page moves and exports.
+---
+
+## Changing a word
+
+If you change “east” to “west”, the rest of the line should start where it
+did before. Orifold uses the original letter position and baseline when
+it can read them on a single horizontal, left-aligned line. The position
+survives a second edit, saving and PDF export.
+
+You can still move and resize the box. Check the result when a font is
+substituted or a longer sentence wraps. Edits can leave the old text
+extractable. Use [Redact](/Orifold/edit/redact/) for sensitive information.
+
+## Checking an older signature
+
+A PDF with a SHA-1 signature still opens. The inspector shows **SHA-1 unsupported**
+and leaves identity trust unavailable. This message alone cannot tell you
+whether the file changed. Ask the sender to sign a new copy with SHA-256
+if you need to verify it. A valid signature and a trusted identity remain
+separate checks.
+
+## Correcting a prefilled answer
+
+When you replace or clear text in a prefilled field, Orifold checks the
+saved field value. **Lock form answers** draws the answer once so the
+previous text does not show through. Keep the original and check the
+[saved form](/Orifold/fill-sign/forms/#current-limits) in another viewer.
+
+## Working in two windows
+
+Open two documents side by side. Editing or deleting a note should affect only
+the window that owns it. Press **⌘Z** to undo and **⌘Y** to redo without
+switching windows. After a page move, Undo follows that note on its
+current page. Pressing Tab to reach a form field clears the previous selection.
+The inspector translates six common annotation types. Other types can still
+show their PDF names.
+
+Deleting a sticky note removes its linked popup from the saved PDF and the
+exported copy. If Orifold cannot tell which popup belongs to the note, it
+stops the deletion. For sensitive information, use redaction and check a
+separate copy.
+
+## Saving a rearranged document
+
+If you move page three to the front, a rich-text conversion could recreate the
+original order. Orifold now stops that conversion. [Export a PDF](/Orifold/export/export-save/)
+to preserve the visible order, or undo the change to recover source export.
+Deleting a page and duplicating another can restore the original page count.
+An editable save now keeps the deleted source out of that file. Orifold stops
+export to the original format if it would silently discard your formatting.
+
+## When a move stops
+
+For [moves between documents](/Orifold/import/organize-pages/), check both
+documents for forms and committed text edits. Moving the final page also requires
+checking the source for embedded attachments. Keep the originals and verify
+bookmarks and attachments after export.
+
+## Before sharing
+
+Reopen a copy in another viewer to check form answers. Visual text replacement
+can leave searchable text behind. Use redaction for sensitive material and
+verify the output.
+
+These notes describe the source version. Check the
+[published downloads and checksums](https://github.com/udhawan97/Orifold/releases/latest)
+for availability.

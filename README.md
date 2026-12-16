@@ -59,9 +59,9 @@ The app supports **English, Español, Français, हिन्दी, 日本語, 
 The documentation is currently in English. [Browse the complete guide](https://udhawan97.github.io/Orifold/get-started/workflows/).
 
 <p align="center">
-  <a href="docs/assets/screenshots/workspace-v0-12-2.png"><img src="docs/assets/screenshots/workspace-v0-12-2.png" alt="Current Orifold source build with the bundled My Lord Bag of Rice sample, expanded page thumbnails, editing toolbar, and PDF canvas" width="880"></a>
+  <a href="docs/assets/screenshots/workspace-v0-12-2.png"><img src="docs/assets/screenshots/workspace-v0-12-2.png" alt="Orifold 0.12.2 source build with the bundled My Lord Bag of Rice sample, expanded page thumbnails, editing toolbar, and PDF canvas" width="880"></a>
 </p>
-<p align="center"><sub>Actual source-build capture, using the bundled fictional sample. See <a href="docs/assets/MEDIA_MANIFEST.md">capture provenance</a>.</sub></p>
+<p align="center"><sub>Captured during development of 0.12.2 using the bundled fictional sample. See <a href="docs/assets/MEDIA_MANIFEST.md">capture details</a>.</sub></p>
 
 ## Your first PDF
 
@@ -89,8 +89,12 @@ network access. It does not enforce a per-host network allowlist. [Read the priv
 
 ## Current limits
 
-- **Forms:** page moves between source documents refuse form-bearing input before mutation. Reader Mode form-answer serialization remains under investigation; reopen a saved copy and verify answers before relying on it. [Form limits](https://udhawan97.github.io/Orifold/fill-sign/forms/#current-limits).
-- **Empty sources and attachments:** moving a source’s final page removes that source from the workspace. Transfer of its embedded files and document-level catalog data is not verified. Keep the original and inspect the output. [Page-move boundaries](https://udhawan97.github.io/Orifold/import/organize-pages/#preserve-source-documents).
+- **Inline text.** A word change on a supported horizontal line now keeps the original starting position. Check the exported copy for wrapping, font substitutions and complex layouts. Use Redact to remove sensitive text.
+- **Digital signatures.** Orifold labels legacy SHA-1 signatures as unsupported and leaves identity trust unavailable. Ask the signer for a fresh SHA-256 signature if you need to verify the document.
+
+- **Incoming attachments:** the preferred PDF import path removes existing embedded files during hardening; a compatibility fallback can retain them. Keep the original and extract needed files before import, then deliberately add them through **Inspector → Attachments**. Check the resulting inventory. Attachments added in Orifold survive normal save/export; **Sanitize for sharing** removes them.
+- **Forms** — Orifold checks edited text values when saving prefilled forms. Moving pages between source documents stops if either document contains a form. Reader Mode still needs further testing. Keep the original and verify each answer in a second viewer. [Form limits](https://udhawan97.github.io/Orifold/fill-sign/forms/#current-limits).
+- **Page moves:** cross-document moves refuse affected sources with committed inline-text edits. A source’s final page also stays put when its attachment catalog is present or its absence cannot be verified. Other document-level catalog transfer remains unverified; keep originals and inspect the output. [Page-move boundaries](https://udhawan97.github.io/Orifold/import/organize-pages/#preserve-source-documents).
 - **Visual text replacement:** original text may remain searchable, copyable, extractable, or available to assistive technology. Use the separate beta **Redact** tool for supported permanent removal; unsupported boundaries are refused. [Redaction guide](https://udhawan97.github.io/Orifold/edit/redact/).
 - **Conversions and layout:** imported Office/text documents become PDFs. Reflow, DOCX, image output, and booklet layouts have format-specific limitations; inspect the result in the viewer or printer you will use.
 - **Verification:** source tests and CI do not establish complete native VoiceOver, printing, installed-app update/restore, or notarization acceptance. This release series remains beta.
@@ -166,7 +170,7 @@ local system frameworks; read the [release gate](https://udhawan97.github.io/Ori
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [Domain vocabulary](CONTEXT.md)
 - [Architecture](https://udhawan97.github.io/Orifold/developers/architecture/) · [Roadmap](https://udhawan97.github.io/Orifold/developers/roadmap/)
-- [Release notes](https://udhawan97.github.io/Orifold/releases/) · [Source changelog](docs/release-v0.12.2.md)
+- [Release notes](https://udhawan97.github.io/Orifold/releases/) · [Source changelog](docs/release-v0.12.3.md)
 
 </details>
 

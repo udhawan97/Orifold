@@ -168,6 +168,8 @@ struct EditableTextBlock: Codable, Identifiable, Equatable {
     /// surrounding grid lines. Excludes the block's own underline (which IS erased). Empty
     /// when the block isn't near any rules.
     var protectedRuleBounds: [CGRect] = []
+    /// First visible character's pen position in PDF space, independent of the ink box.
+    var firstGlyphOrigin: CGPoint?
 }
 
 struct PDFTextEditOperation: Codable, Identifiable, Equatable {
@@ -176,6 +178,9 @@ struct PDFTextEditOperation: Codable, Identifiable, Equatable {
     var sourceBlockID: UUID
     var sourceBounds: CGRect
     var sourceLineBounds: [CGRect] = []
+    /// Re-edits use a synthetic block with no glyphs. Retain the original pen position
+    /// so a later edit cannot drift or anchor itself to the padded hit target.
+    var sourceGlyphOrigin: CGPoint?
     /// Detected underline stroke rects on the original text (see `EditableTextBlock.underlineBounds`).
     /// Erased in full on export so a commit never leaves half an underline exposed under the
     /// replacement. Empty when the source text was not underlined.
@@ -224,7 +229,7 @@ struct PDFTextEditOperation: Codable, Identifiable, Equatable {
         case id, pageRefID, sourceBlockID, sourceBounds, sourceLineBounds, sourceUnderlineBounds, sourcePreserveRuleBounds, sourceText, editedBounds, columnBounds
         case replacementText, fontName, fontSize, textColor, alignment, underline, originalFormat, isInsertion
         case didManuallyReposition, didManuallyResizeWidth, didManuallyResizeHeight, didManuallyChangeStyle
-        case didApplyMatchedGeometry
+        case didApplyMatchedGeometry, sourceGlyphOrigin
         case createdAt, modifiedAt
     }
 
@@ -326,6 +331,7 @@ struct PDFTextEditOperation: Codable, Identifiable, Equatable {
         didManuallyResizeHeight = try c.decodeIfPresent(Bool.self, forKey: .didManuallyResizeHeight) ?? false
         didManuallyChangeStyle = try c.decodeIfPresent(Bool.self, forKey: .didManuallyChangeStyle) ?? false
         didApplyMatchedGeometry = try c.decodeIfPresent(Bool.self, forKey: .didApplyMatchedGeometry) ?? false
+        sourceGlyphOrigin = try c.decodeIfPresent(CGPoint.self, forKey: .sourceGlyphOrigin)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? createdAt
     }

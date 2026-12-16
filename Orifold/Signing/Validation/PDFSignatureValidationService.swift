@@ -6,6 +6,7 @@ import SwiftASN1
 enum PDFSignatureIntegrityVerdict: Equatable {
     case valid
     case invalid
+    case unsupportedSHA1
 }
 
 enum PDFSignatureTrustVerdict: Equatable {
@@ -84,8 +85,8 @@ enum PDFSignatureValidationService {
             ?? L10n.string("signature.validation.unknownSigner")
         let integrity = await integrityVerdict(of: cmsData, digestInput: digestInput)
         let trust: PDFSignatureTrustVerdict
-        if let signature {
-            trust = await trustVerdict(of: signature)
+        if integrity == .valid, let signature, let signer, let leaf = derEncoded(signer.certificate) {
+            trust = await trustVerdict(of: signature, leaf: leaf)
         } else {
             trust = .unavailable
         }
@@ -193,18 +194,13 @@ enum PDFSignatureValidationService {
             return .valid
         case .failure(.invalidCMSBlock):
             return .invalid
+        case .failure(.unsupportedSHA1):
+            return .unsupportedSHA1
         }
     }
 
-    private static func trustVerdict(of signature: CMSSignature) async -> PDFSignatureTrustVerdict {
-        let certificateDER = signature.certificates.compactMap(derEncoded)
-        guard !certificateDER.isEmpty else { return .unavailable }
-
-        let signer = ((try? signature.signers) ?? []).first
-        let chain = signer.map { signerCertificate in
-            let leaf = derEncoded(signerCertificate.certificate)
-            return ([leaf].compactMap { $0 } + certificateDER).uniqued()
-        } ?? certificateDER
+    private static func trustVerdict(of signature: CMSSignature, leaf: Data) async -> PDFSignatureTrustVerdict {
+        let chain = ([leaf] + signature.certificates.compactMap(derEncoded)).uniqued()
         guard let evaluation = try? await CertificateTrustEvaluator.evaluate(
             certificateChainDER: chain,
             checksRevocation: false

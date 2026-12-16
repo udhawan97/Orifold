@@ -1,5 +1,10 @@
 # Getting a Digital ID for Signing PDFs
 
+Orifold signs with SHA-256. Older PDFs with SHA-1 signatures still open.
+If the inspector says **SHA-1 unsupported**, Orifold cannot verify the signature
+or confirm the identity. Ask the signer for a new copy signed with SHA-256.
+Keep the original for your records.
+
 Orifold is free and open source, and **signing costs you nothing**. This guide is only for people
 who want their signature to show a **trusted, verified identity automatically** in Adobe Acrobat and
 Reader. That requires a certificate issued by a trusted Certificate Authority (CA) — a paid,

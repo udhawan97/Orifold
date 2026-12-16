@@ -271,7 +271,8 @@ enum WorkspaceOperationalCopy {
 /// documents: `PDFDocument` is not `Sendable`, `Data` is.
 struct BakedExportPayload: Sendable {
     let baked: BakedPDFData
-    let outline: [PDFOutlineReader.OutlineNode]
+    /// nil skips a rewrite; an explicitly empty list clears existing source bookmarks.
+    let outline: [PDFOutlineReader.OutlineNode]?
     let attachments: [WorkspaceViewModel.CollectedAttachment]
 }
 
@@ -609,7 +610,33 @@ final class WorkspaceViewModel {
         document.workspace.documents.isEmpty && pageCount == 0 && selectedPageRefID == nil
     }
 
-    weak var undoManager: UndoManager?
+    weak var undoManager: UndoManager? {
+        didSet {
+            guard oldValue !== undoManager else { return }
+            undoObservation = nil
+            guard let manager = undoManager else { return }
+            // Observe the window's actual history transitions. Annotation edits can
+            // finish without rebuilding the PDF or changing the focused window.
+            let events: [Notification.Name] = [
+                .NSUndoManagerDidCloseUndoGroup, .NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange
+            ]
+            undoObservation = Publishers.MergeMany(events.map { NotificationCenter.default.publisher(for: $0) })
+                .sink { [weak self, weak manager] event in
+                    guard let manager, event.object as? UndoManager === manager else { return }
+                    self?.undoRevision &+= 1
+                }
+        }
+    }
+
+    @ObservationIgnored private var undoObservation: AnyCancellable?
+    private var undoRevision = 0
+
+    /// Keep toolbar and menu validation in sync for structural and in-place edits.
+    var commandUndoManager: UndoManager? {
+        _ = structureRevision
+        _ = undoRevision
+        return undoManager
+    }
 
     private let engine: PDFEngine
     private let processingEngine: PDFProcessingEngine
@@ -1769,6 +1796,7 @@ final class WorkspaceViewModel {
             .flatMap(\.pageRefs))
         document.workspace.documents.removeAll { removedIds.contains($0.id) }
         document.workspace.pageEditStates.removeAll { removedPageRefIDs.contains($0.pageRefID) }
+        document.workspace.objectEditStates.removeAll { removedPageRefIDs.contains($0.pageRefID) }
         clearCommentAnchors(forRemovedPageRefIDs: removedPageRefIDs)
         removeSignaturePlacements(forRemovedPageRefIDs: removedPageRefIDs)
         removeDecorations(forRemovedPageRefIDs: removedPageRefIDs)
@@ -1896,6 +1924,19 @@ final class WorkspaceViewModel {
     private struct MemberTimelineSnapshot {
         var canonicalPDFData: [UUID: Data]
         var livePDFData: [UUID: Data]
+        // A shared page can have a newer answer than its serialized AcroForm.
+        var textAnswers: [UUID: [PDFFormValueOverride]]
+
+        func restoredPDFs(for members: [MemberDocument], fallback: [UUID: Data] = [:]) throws -> [(MemberDocument, PDFDocument)] {
+            try members.map { member in
+                guard let data = livePDFData[member.id] ?? fallback[member.id],
+                      let pdf = PDFDocument(data: data) else { throw PDFFormSupport.FormError.invalidPDF }
+                if let answers = textAnswers[member.id] {
+                    try PDFFormSupport.applyTextAnswers(answers, to: pdf)
+                }
+                return (member, pdf)
+            }
+        }
     }
 
     private func captureMemberTimelineSnapshot() -> MemberTimelineSnapshot {
@@ -1903,7 +1944,11 @@ final class WorkspaceViewModel {
         let canonicalPDFData = document.memberPDFData
         return MemberTimelineSnapshot(
             canonicalPDFData: canonicalPDFData,
-            livePDFData: currentPDFData()
+            livePDFData: currentPDFData(),
+            textAnswers: loadedPDFs.reduce(into: [:]) { values, loaded in
+                let answers = PDFFormSupport.textAnswers(in: loaded.1)
+                if !answers.isEmpty { values[loaded.0.id] = answers }
+            }
         )
     }
 
@@ -1936,6 +1981,10 @@ final class WorkspaceViewModel {
     }
 
     private func restore(_ snapshot: OrderSnapshot, registersInverse: Bool = true) {
+        guard let restored = try? snapshot.memberTimeline.restoredPDFs(for: snapshot.documents) else {
+            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
+            return
+        }
         // Register the inverse so the restore itself is redoable — undo closures that
         // register nothing leave NSUndoManager's redo stack empty, which silently made
         // every order-snapshot operation (page delete/move/duplicate, document reorder,
@@ -1964,11 +2013,7 @@ final class WorkspaceViewModel {
         document.workspace.objectEditStates = snapshot.objectEditStates
         objectBaseData = snapshot.objectBaseData
         lastOCRQualityReport = snapshot.ocrQualityReport
-        loadedPDFs = snapshot.documents.compactMap { member in
-            guard let data = snapshot.memberTimeline.livePDFData[member.id],
-                  let pdf = PDFDocument(data: data) else { return nil }
-            return (member, pdf)
-        }
+        loadedPDFs = restored
         textAnalysisCache.removeAll()
         objectAnalysisCache.removeAll()
         if !registersInverse {
@@ -2074,7 +2119,7 @@ final class WorkspaceViewModel {
         reconcileLiveFormValuesWithLoadedPages()
         var result: [UUID: Data] = [:]
         for (member, pdf) in loadedPDFs {
-            guard let data = PDFSerializer.data(from: pdf),
+            guard let data = PDFFormSupport.serializedMemberData(from: pdf),
                   PDFDocument(data: data)?.pageCount == pdf.pageCount else {
                 throw PDFKitEngine.ExportAssemblyError.unreadableMember(member.displayName)
             }
@@ -2197,6 +2242,12 @@ final class WorkspaceViewModel {
     }
 
     private func restoreInlineTextEditSnapshot(_ snapshot: InlineTextEditSnapshot, actionName: String) {
+        guard let restored = try? snapshot.memberTimeline.restoredPDFs(
+            for: document.workspace.documents, fallback: document.memberPDFData
+        ) else {
+            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
+            return
+        }
         let inverse = captureInlineTextEditSnapshot()
         document.workspace.pageEditStates = snapshot.editStates
         document.workspace.objectEditStates = snapshot.objectEditStates
@@ -2215,12 +2266,7 @@ final class WorkspaceViewModel {
             }
         }
         document.memberPDFData = mergedCanonicalPDFData
-        loadedPDFs = document.workspace.documents.compactMap { member in
-            guard let data = snapshot.memberTimeline.livePDFData[member.id]
-                    ?? mergedCanonicalPDFData[member.id],
-                  let pdf = PDFDocument(data: data) else { return nil }
-            return (member, pdf)
-        }
+        loadedPDFs = restored
         applyPageRotations(snapshot.pageRotations)
         textAnalysisCache.removeAll()
         rebuild()
@@ -2616,13 +2662,29 @@ final class WorkspaceViewModel {
         let annotationID: String
     }
 
+    private struct AnnotationDeletionState {
+        let signature: SignaturePlacement?
+        let signatureIndex: Int?
+        let signingIdentity: (any SigningIdentity)?
+    }
+
+    func ownsAnnotation(_ annotation: PDFAnnotation) -> Bool {
+        guard annotation.type != "Popup", let page = annotation.page,
+              BakeStamp.userAnnotations(on: page).contains(where: { $0 === annotation }) else { return false }
+        return loadedPDFs.contains { _, pdf in
+            (0..<pdf.pageCount).contains { pdf.page(at: $0) === page }
+        }
+    }
+
     /// PDFKit objects are replaced by replay and order undo. Only a persisted annotation
     /// identity together with a stable PageRef may cross that boundary in an undo closure.
-    private func annotationUndoTarget(for annotation: PDFAnnotation) -> AnnotationUndoTarget? {
-        guard let page = annotation.page else { return nil }
+    private func annotationUndoTarget(for annotation: PDFAnnotation, deleting: Bool = false) -> AnnotationUndoTarget? {
+        guard annotation.type != "Popup", !BakeStamp.isStamp(annotation), let page = annotation.page else { return nil }
         for (member, pdf) in loadedPDFs {
             guard let localIndex = (0..<pdf.pageCount).first(where: { pdf.page(at: $0) === page }),
                   member.pageRefs.indices.contains(localIndex) else { continue }
+            // Refuse an ambiguous deletion before assigning metadata to the live note.
+            if deleting, case .ambiguous = linkedPopup(for: annotation, on: page) { return nil }
             let identity = annotation.value(forAnnotationKey: Self.annotationIdentityKey) as? String
                 ?? UUID().uuidString
             annotation.setValue(identity, forAnnotationKey: Self.annotationIdentityKey)
@@ -2638,7 +2700,7 @@ final class WorkspaceViewModel {
     }
 
     private func annotationUndoMatches(_ target: AnnotationUndoTarget, on page: PDFPage) -> [PDFAnnotation] {
-        page.annotations.filter {
+        BakeStamp.userAnnotations(on: page).filter {
             $0.value(forAnnotationKey: Self.annotationIdentityKey) as? String == target.annotationID
         }
     }
@@ -2649,7 +2711,7 @@ final class WorkspaceViewModel {
 
     func removeNoteComment(_ note: PDFNoteComment) {
         guard canPerformMutatingAction() else { return }
-        guard let target = annotationUndoTarget(for: note.annotation),
+        guard let target = annotationUndoTarget(for: note.annotation, deleting: true),
               let template = note.annotation.copy() as? PDFAnnotation else {
             showAnnotationUndoTargetMissing()
             return
@@ -2658,8 +2720,109 @@ final class WorkspaceViewModel {
                                   actionName: L10n.string("undo.removeNote"))
     }
 
+    private func annotationUndoCopy(_ annotation: PDFAnnotation, target: AnnotationUndoTarget,
+                                    signature: SignaturePlacement?) -> PDFAnnotation? {
+        let copy: PDFAnnotation
+        if let signature {
+            guard let image = NSImage(data: signature.imageData) else { return nil }
+            copy = SignatureImageAnnotation(bounds: annotation.bounds, image: image, placementID: signature.id)
+            PDFAnnotationEditSnapshot(annotation: annotation).restore(to: copy)
+        } else {
+            guard let annotationCopy = annotation.copy() as? PDFAnnotation else { return nil }
+            copy = annotationCopy
+        }
+        copy.setValue(target.annotationID, forAnnotationKey: Self.annotationIdentityKey)
+        return copy
+    }
+
+    private enum NotePopupLink {
+        case absent
+        case linked(PDFAnnotation)
+        case ambiguous
+    }
+
+    private func linkedPopup(for note: PDFAnnotation, on page: PDFPage) -> NotePopupLink {
+        guard note.type == "Text" else { return .absent }
+        let annotations = BakeStamp.userAnnotations(on: page)
+        let popups = annotations.filter { $0.type == "Popup" }
+        guard !popups.isEmpty else { return .absent }
+        let direct = popups.filter {
+            $0 === note.popup || ($0.value(forAnnotationKey: .parent) as? PDFAnnotation) === note
+        }
+        if let linked = direct.first {
+            guard direct.count == 1 else { return .ambiguous }
+            if let owner = linked.value(forAnnotationKey: .parent) as? PDFAnnotation, owner !== note {
+                return .ambiguous
+            }
+            return .linked(linked)
+        }
+        guard note.popup != nil else { return .absent }
+
+        // Imported notes can have a detached PDFKit popup and no live /Parent.
+        // Require a unique mapping to the original page and reciprocal PDF links.
+        // PDFKit normalizes sticky notes to 24 points, preserving the top left.
+        func matchesAnchor(_ bounds: CGRect) -> Bool {
+            bounds.minX == note.bounds.minX && bounds.maxY == note.bounds.maxY
+        }
+        var entries: CGPDFArrayRef?
+        guard annotations.filter({ $0.type == "Text" && matchesAnchor($0.bounds) }).count == 1,
+              let dictionary = page.pageRef?.dictionary,
+              CGPDFDictionaryGetArray(dictionary, "Annots", &entries), let entries else { return .ambiguous }
+
+        var original: CGPDFDictionaryRef?
+        var children: [CGPDFDictionaryRef] = []
+        for index in 0..<CGPDFArrayGetCount(entries) {
+            var item: CGPDFDictionaryRef?
+            var subtype: UnsafePointer<CChar>?
+            guard CGPDFArrayGetDictionary(entries, index, &item), let item,
+                  CGPDFDictionaryGetName(item, "Subtype", &subtype), let subtype else { continue }
+            switch String(cString: subtype) {
+            case "Text":
+                guard let bounds = Self.annotationRect(item), matchesAnchor(bounds) else { continue }
+                guard original == nil else { return .ambiguous }
+                original = item
+            case "Popup":
+                children.append(item)
+            default:
+                continue
+            }
+        }
+
+        // Some writers duplicate the note and popup in /Annots. In those files
+        // the reciprocal references point to the same underlying pair of objects.
+        var popup: CGPDFDictionaryRef?
+        var parent: CGPDFDictionaryRef?
+        var backLink: CGPDFDictionaryRef?
+        guard let original, CGPDFDictionaryGetDictionary(original, "Popup", &popup), let popup,
+              let bounds = Self.annotationRect(popup),
+              CGPDFDictionaryGetDictionary(popup, "Parent", &parent), let parent,
+              Self.annotationRect(parent) == Self.annotationRect(original),
+              CGPDFDictionaryGetDictionary(parent, "Popup", &backLink), backLink == popup else { return .ambiguous }
+
+        let raw = children.filter { Self.annotationRect($0) == bounds }
+        let live = popups.filter { $0.bounds == bounds }
+        var listedParent: CGPDFDictionaryRef?
+        guard raw.count == 1, let entry = raw.first,
+              CGPDFDictionaryGetDictionary(entry, "Parent", &listedParent), listedParent == parent,
+              live.count == 1, let linked = live.first,
+              linked.value(forAnnotationKey: .parent) == nil else { return .ambiguous }
+        return .linked(linked)
+    }
+
+    private static func annotationRect(_ dictionary: CGPDFDictionaryRef) -> CGRect? {
+        var array: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(dictionary, "Rect", &array), let array,
+              CGPDFArrayGetCount(array) == 4 else { return nil }
+        var coords = [CGPDFReal](repeating: 0, count: 4)
+        for index in coords.indices {
+            guard CGPDFArrayGetNumber(array, index, &coords[index]), coords[index].isFinite else { return nil }
+        }
+        return CGRect(x: coords[0], y: coords[1], width: coords[2] - coords[0], height: coords[3] - coords[1]).standardized
+    }
+
     private func restoreAnnotationPresence(_ target: AnnotationUndoTarget, template: PDFAnnotation,
-                                           present: Bool, actionName: String) {
+                                           present: Bool, actionName: String,
+                                           deletionState: AnnotationDeletionState? = nil) {
         guard let page = annotationUndoPage(target) else {
             showAnnotationUndoTargetMissing()
             return
@@ -2667,20 +2830,50 @@ final class WorkspaceViewModel {
         let matches = annotationUndoMatches(target, on: page)
         let inverseTemplate: PDFAnnotation
         if present {
-            guard matches.isEmpty, let copy = template.copy() as? PDFAnnotation else {
+            guard matches.isEmpty,
+                  let copy = annotationUndoCopy(template, target: target, signature: deletionState?.signature) else {
                 showAnnotationUndoTargetMissing()
                 return
             }
             page.addAnnotation(copy)
+            if let deletionState {
+                selectedAnnotation = copy
+                selectedStampDecorationID = nil
+                if let signature = deletionState.signature {
+                    document.workspace.signatures.removeAll { $0.id == signature.id }
+                    let index = min(deletionState.signatureIndex ?? document.workspace.signatures.count,
+                                    document.workspace.signatures.count)
+                    document.workspace.signatures.insert(signature, at: index)
+                    signingIdentitiesByPlacementID[signature.id] = deletionState.signingIdentity
+                }
+            }
             inverseTemplate = template
         } else {
             guard matches.count == 1, let annotation = matches.first,
-                  let copy = annotation.copy() as? PDFAnnotation else {
+                  let copy = annotationUndoCopy(annotation, target: target, signature: deletionState?.signature) else {
                 showAnnotationUndoTargetMissing()
                 return
             }
             inverseTemplate = copy
+            switch linkedPopup(for: annotation, on: page) {
+            case .absent:
+                break
+            case .ambiguous:
+                showAnnotationUndoTargetMissing()
+                return
+            case .linked(let popup):
+                guard let savedPopup = popup.copy() as? PDFAnnotation else {
+                    showAnnotationUndoTargetMissing()
+                    return
+                }
+                copy.popup = savedPopup
+                page.removeAnnotation(popup)
+            }
             page.removeAnnotation(annotation)
+            if let signature = deletionState?.signature {
+                document.workspace.signatures.removeAll { $0.id == signature.id }
+                signingIdentitiesByPlacementID.removeValue(forKey: signature.id)
+            }
             let selectedAnnotationID = selectedAnnotation?
                 .value(forAnnotationKey: Self.annotationIdentityKey) as? String
             if selectedAnnotation === annotation
@@ -2691,7 +2884,8 @@ final class WorkspaceViewModel {
         markAnnotationsModified()
         undoManager?.registerUndo(withTarget: self) { vm in
             guard vm.canPerformUndoMutation() else { return }
-            vm.restoreAnnotationPresence(target, template: inverseTemplate, present: !present, actionName: actionName)
+            vm.restoreAnnotationPresence(target, template: inverseTemplate, present: !present,
+                                         actionName: actionName, deletionState: deletionState)
         }
         undoManager?.setActionName(actionName)
     }
@@ -2719,7 +2913,7 @@ final class WorkspaceViewModel {
     func registerAnnotationEdit(_ annotation: PDFAnnotation,
                                 from oldSnapshot: PDFAnnotationEditSnapshot,
                                 actionName: String) {
-        guard canPerformMutatingAction() else { return }
+        guard canPerformMutatingAction(), ownsAnnotation(annotation) else { return }
         guard let target = annotationUndoTarget(for: annotation) else {
             markAnnotationsModified()
             showAnnotationUndoTargetMissing()
@@ -2851,12 +3045,9 @@ final class WorkspaceViewModel {
     // MARK: - Discard changes & close
 
     /// True once the document differs from how it was opened. Drives whether the
-    /// "Discard Changes & Close" escape hatch is offered. Reads `structureRevision` so it
-    /// re-evaluates after AppKit-driven commits (object move/resize/delete) that don't
-    /// otherwise trigger a SwiftUI refresh — the same gap the toolbar Undo button reads.
+    /// "Discard Changes & Close" escape hatch is offered.
     var hasUnsavedChanges: Bool {
-        _ = structureRevision
-        return undoManager?.canUndo == true
+        commandUndoManager?.canUndo == true
     }
 
     /// Rolls every piece of in-memory document state back to the `initialDocumentState`
@@ -3015,9 +3206,9 @@ final class WorkspaceViewModel {
         let field = formSummary.fields[next]
         if let ref = document.workspace.pageOrder.first(where: { $0.id == field.pageRefID }),
            let pageIndex = combinedPageIndex(for: ref) {
-            NotificationCenter.default.post(
-                name: .orifoldJumpToFormField,
-                object: PDFFormFieldNavigationTarget(
+            NotificationCenter.default.postWorkspaceCommand(
+                .orifoldJumpToFormField, to: self,
+                payload: PDFFormFieldNavigationTarget(
                     pageIndex: pageIndex,
                     bounds: field.bounds,
                     fieldType: field.fieldType
@@ -3029,6 +3220,10 @@ final class WorkspaceViewModel {
     func resetFormFields() {
         guard canPerformMutatingAction(), formSummary.containsForm else { return }
         let snapshot = captureOrderSnapshot()
+        guard (try? snapshot.memberTimeline.restoredPDFs(for: snapshot.documents)) != nil else {
+            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
+            return
+        }
         var changed = false
         for (_, pdf) in loadedPDFs {
             for pageIndex in 0..<pdf.pageCount {
@@ -3139,7 +3334,7 @@ final class WorkspaceViewModel {
                 pageIndices: pageIndices,
                 pageRefIDs: Set(refs.map(\.id)),
                 previousLive: previousLive,
-                previousLoadedPDFData: PDFSerializer.data(from: loadedPDF),
+                previousLoadedPDFData: PDFFormSupport.serializedMemberData(from: loadedPDF),
                 currentLive: currentLive,
                 original: originalMemberPDFData[member.id],
                 objectBase: objectBaseData[member.id]
@@ -3412,7 +3607,7 @@ final class WorkspaceViewModel {
     }
 
     private static func preservingLiveInteractiveState(in data: Data, from pdf: PDFDocument) -> Data? {
-        guard let serialized = PDFSerializer.data(from: pdf),
+        guard let serialized = PDFFormSupport.serializedMemberData(from: pdf),
               PDFDocument(data: serialized)?.pageCount == pdf.pageCount,
               let interactive = QPDFService.replacingInteractiveState(in: data, from: serialized) else { return nil }
         let rotations = Dictionary(uniqueKeysWithValues: (0..<pdf.pageCount).compactMap { index in
@@ -4180,7 +4375,7 @@ final class WorkspaceViewModel {
             selectedPageRefIDs = [ref.id]
         }
         if let pageIndex = combinedPageIndex(for: ref) {
-            NotificationCenter.default.post(name: .orifoldJumpToPageIndex, object: pageIndex)
+            NotificationCenter.default.postWorkspaceCommand(.orifoldJumpToPageIndex, to: self, payload: pageIndex)
         }
     }
 
@@ -4650,6 +4845,13 @@ final class WorkspaceViewModel {
             didManuallyChangeStyle: didManuallyChangeStyle,
             didApplyMatchedGeometry: didApplyMatchedGeometry
         )
+        if sourceBlock.textSource == .pdfiumGlyphs, sourceBlock.editability == .direct,
+           sourceBlock.lines.count == 1, !sourceBlock.hasSyntheticGlyphs,
+           sourceBlock.pageRotation == 0, sourceBlock.rotation == 0,
+           let matrix = sourceBlock.transform, matrix.a > 0, matrix.d > 0,
+           matrix.b == 0, matrix.c == 0 {
+            operation.sourceGlyphOrigin = sourceBlock.firstGlyphOrigin
+        }
         // When updating an existing op (same sourceBlockID), preserve the original
         // sourceBounds so erase targeting and edit identity remain tied to the
         // original text even when the user re-edits a previously-placed replacement.
@@ -4657,6 +4859,7 @@ final class WorkspaceViewModel {
            let existingOp = document.workspace.pageEditStates[stateIndex].operations.first(where: { $0.sourceBlockID == sourceBlock.id }) {
             operation.sourceBounds = existingOp.sourceBounds
             operation.sourceLineBounds = existingOp.sourceLineBounds
+            operation.sourceGlyphOrigin = existingOp.sourceGlyphOrigin
             operation.sourceUnderlineBounds = existingOp.sourceUnderlineBounds
             operation.sourcePreserveRuleBounds = existingOp.sourcePreserveRuleBounds
             operation.didApplyMatchedGeometry = operation.didApplyMatchedGeometry || existingOp.didApplyMatchedGeometry
@@ -4675,8 +4878,8 @@ final class WorkspaceViewModel {
                 ? operation.didManuallyChangeStyle
                 : (operation.didManuallyChangeStyle || existingOp.didManuallyChangeStyle)
         }
-        // The live editor has already committed its page-space box. Keep that geometry
-        // intact, then let measuredBounds expand only as needed for longer text.
+        // Respect manual geometry. Automatic edits can align to the PDF pen position
+        // once Core Text has measured the final frame.
         operation.editedBounds = PDFEditedPageRenderer.measuredBounds(
             for: operation,
             pageBounds: basePage.bounds(for: .cropBox),
@@ -4819,6 +5022,9 @@ final class WorkspaceViewModel {
         guard !affectedMembers.isEmpty else { return false }
 
         let snapshot = captureInlineTextEditSnapshot()
+        // Replay replaces array entries with new documents. Keep the original
+        // instances for rollback, including any unsaved text in shared widgets.
+        let previousLoadedPDFs = loadedPDFs
 
         // Freeze the canonical pre-edit base on the first object edit. Persisted object ops are
         // retained and replayed from this base; dropping them here used to make reopen + re-edit
@@ -4838,11 +5044,7 @@ final class WorkspaceViewModel {
             objectBaseData = snapshot.objectBaseData
             objectSelection = snapshot.objectSelection
             document.memberPDFData = snapshot.memberTimeline.canonicalPDFData
-            loadedPDFs = document.workspace.documents.compactMap { m in
-                snapshot.memberTimeline.livePDFData[m.id]
-                    .flatMap { PDFDocument(data: $0) }
-                    .map { (m, $0) }
-            }
+            loadedPDFs = previousLoadedPDFs
             objectAnalysisCache.removeAll(); textAnalysisCache.removeAll()
             rebuild()
             showEditWarning(.objectCommitFailed)
@@ -4903,9 +5105,8 @@ final class WorkspaceViewModel {
                 objectOperations: objectsByPage[refID] ?? []
             )
         }
-        let currentData = loadedPDFs.first(where: { $0.0.id == memberID })
-            .flatMap { PDFSerializer.data(from: $0.1) }
-            ?? document.memberPDFData[memberID]
+        guard let loadedIndex = loadedPDFs.firstIndex(where: { $0.0.id == memberID }),
+              let currentData = PDFFormSupport.serializedMemberData(from: loadedPDFs[loadedIndex].1) else { return false }
         guard let result = WorkspaceEditReplayEngine.replay(
             baseData: baseData,
             currentData: currentData,
@@ -4918,8 +5119,7 @@ final class WorkspaceViewModel {
             )
             return false
         }
-        guard let freshPDF = PDFDocument(data: result.data),
-              let loadedIndex = loadedPDFs.firstIndex(where: { $0.0.id == memberID }) else { return false }
+        guard let freshPDF = PDFDocument(data: result.data) else { return false }
 
         document.memberPDFData[memberID] = result.data
         loadedPDFs[loadedIndex] = (loadedPDFs[loadedIndex].0, freshPDF)
@@ -5339,7 +5539,7 @@ final class WorkspaceViewModel {
             objectBase = prepared
         }
         // Only annotations/forms and rotations come from PDFKit; content and catalogs stay qpdf-backed.
-        guard let serializedLive = PDFSerializer.data(from: loadedPDF),
+        guard let serializedLive = PDFFormSupport.serializedMemberData(from: loadedPDF),
               let interactive = QPDFService.replacingInteractiveState(in: reorderedLive, from: serializedLive),
               let preparedLive = QPDFService.settingPageRotations(interactive, rotationsByPageIndex:
                 Dictionary(uniqueKeysWithValues: (0..<loadedPDF.pageCount).compactMap { index in
@@ -5351,6 +5551,12 @@ final class WorkspaceViewModel {
         document.memberPDFData[memberID] = preparedLive
         originalMemberPDFData[memberID] = pristine
         objectBaseData[memberID] = objectBase
+        // Preserve source eligibility independently of the replay indexes reset below.
+        // Only mark after every byte lane prepared successfully; order Undo restores the
+        // payload with its original marker and exact source bytes as one snapshot.
+        if indexes != Array(member.pageRefs.indices) {
+            document.sourcePayloads[memberID]?.sourceLayoutChanged = true
+        }
         for (localIndex, refID) in member.pageRefs.enumerated() {
             if let orderIndex = document.workspace.pageOrder.firstIndex(where: { $0.id == refID }) {
                 document.workspace.pageOrder[orderIndex].sourcePageIndex = localIndex
@@ -5820,32 +6026,34 @@ final class WorkspaceViewModel {
             deleteSelectedStampDecoration()
             return
         }
-        guard let ann = selectedAnnotation, let page = ann.page else {
+        guard let ann = selectedAnnotation else {
             showEditWarning(.annotationCreationFailed)
             return
         }
-        let removedSignature = signaturePlacement(for: ann)
-        let removedIdentity = removedSignature.flatMap { signingIdentitiesByPlacementID[$0.id] }
-        page.removeAnnotation(ann)
-        if let removedSignature {
-            document.workspace.signatures.removeAll { $0.id == removedSignature.id }
-            signingIdentitiesByPlacementID.removeValue(forKey: removedSignature.id)
+        // A stale or foreign selection must never mutate another workspace's live page.
+        guard ownsAnnotation(ann) else {
+            selectedAnnotation = nil
+            return
         }
-        selectedAnnotation = nil
+        guard let target = annotationUndoTarget(for: ann, deleting: true) else {
+            showAnnotationUndoTargetMissing()
+            return
+        }
+        let signature = signaturePlacement(for: ann)
+        let deletionState = AnnotationDeletionState(
+            signature: signature,
+            signatureIndex: signature.flatMap { placement in
+                document.workspace.signatures.firstIndex { $0.id == placement.id }
+            },
+            signingIdentity: signature.flatMap { signingIdentitiesByPlacementID[$0.id] }
+        )
+        guard let template = annotationUndoCopy(ann, target: target, signature: signature) else {
+            showAnnotationUndoTargetMissing()
+            return
+        }
         selectedStampDecorationID = nil
-        markAnnotationsModified()
-        undoManager?.registerUndo(withTarget: self) { vm in
-            guard vm.canPerformUndoMutation() else { return }
-            page.addAnnotation(ann)
-            if let removedSignature {
-                vm.document.workspace.signatures.append(removedSignature)
-                if let removedIdentity {
-                    vm.signingIdentitiesByPlacementID[removedSignature.id] = removedIdentity
-                }
-            }
-            vm.selectedAnnotation = ann
-        }
-        undoManager?.setActionName(L10n.string("undo.deleteAnnotation"))
+        restoreAnnotationPresence(target, template: template, present: false,
+                                  actionName: L10n.string("undo.deleteAnnotation"), deletionState: deletionState)
     }
 
     @discardableResult
@@ -7041,7 +7249,7 @@ final class WorkspaceViewModel {
 
     private func jumpToSearchResult(_ index: Int) {
         guard index >= 0, index < searchResults.count else { return }
-        NotificationCenter.default.post(name: .orifoldJumpToSelection, object: searchResults[index])
+        NotificationCenter.default.postWorkspaceCommand(.orifoldJumpToSelection, to: self, payload: searchResults[index])
     }
 
     // MARK: - Read aloud (Feature C)
@@ -7813,7 +8021,8 @@ final class WorkspaceViewModel {
             try document.exportedPDFDataThrowing(
                 from: snapshot,
                 options: options,
-                formValueOverrides: liveFormValueOverrides
+                formValueOverrides: liveFormValueOverrides,
+                appliesOutlineOverride: false
             ))
         if let preset = options.compressionPreset {
             baked = try baked.mapping { data in
@@ -7905,11 +8114,11 @@ final class WorkspaceViewModel {
     /// its bookmarks correctly and its own serialized bytes do not. Reading the snapshot
     /// back would bake in exactly the corruption this indirection exists to avoid, so
     /// this must keep reading the live documents even though the snapshot is right there.
-    private func concatenatedOutlineNodes() -> [PDFOutlineReader.OutlineNode] {
+    private func concatenatedOutlineNodes() -> [PDFOutlineReader.OutlineNode]? {
         // A user-edited outline replaces the source walk wholesale — including the
         // empty override, which means "the user deleted every bookmark on purpose".
-        if document.workspace.outlineOverride != nil {
-            return overrideOutlineNodesForExport()
+        if let override = PDFOutlineBuilder.workspaceOverrideNodes(in: document.workspace) {
+            return override
         }
         var nodes: [PDFOutlineReader.OutlineNode] = []
         var pagesSoFar = 0
@@ -7918,7 +8127,7 @@ final class WorkspaceViewModel {
             nodes.append(contentsOf: PDFOutlineReader.nodes(in: pdf).map { $0.offsetting(by: pagesSoFar) })
             pagesSoFar += pdf.pageCount
         }
-        return nodes
+        return nodes.isEmpty ? nil : nodes
     }
 
     /// Writes `nodes` into `data` as a `/Outlines` tree, or returns `data` untouched.
@@ -7929,16 +8138,14 @@ final class WorkspaceViewModel {
     /// absent. Degrades silently on any failure — unlike sanitize, a missing bookmark
     /// costs navigation convenience, not privacy, so it must never fail an export.
     private static func applyingOutline(
-        _ nodes: [PDFOutlineReader.OutlineNode],
+        _ nodes: [PDFOutlineReader.OutlineNode]?,
         to data: Data,
         options: WorkspaceExportOptions
     ) -> Data {
         // `.scale` is the one layout whose output page N is still source page N, so its
         // bookmarks stay faithful and the write must keep running.
-        guard options.imposition?.preservesPageMapping != false, !nodes.isEmpty else { return data }
-        guard let pdf = PDFDocument(data: data) else { return data }
-        PDFOutlineBuilder.apply(nodes, to: pdf)
-        return PDFSerializer.data(from: pdf) ?? data
+        guard options.imposition?.preservesPageMapping != false, let nodes else { return data }
+        return PDFOutlineBuilder.applying(nodes, to: data)
     }
 
     /// Applies `options.sanitization` if present. Throws rather than falling
@@ -8097,7 +8304,8 @@ final class WorkspaceViewModel {
         let attachments = try AttachmentsService.capture(in: sourceData)
         let outline = PDFOutlineReader.nodes(in: pdf)
         return try await reducedData(
-            from: BakedExportPayload(baked: BakedPDFData(alreadyFlattened: sourceData), outline: outline, attachments: attachments),
+            from: BakedExportPayload(baked: BakedPDFData(alreadyFlattened: sourceData),
+                                     outline: outline.isEmpty ? nil : outline, attachments: attachments),
             preset: preset,
             options: WorkspaceExportOptions(encryption: encryption, compressionPreset: preset, sanitization: sanitization),
             cancellation: cancellation,
@@ -8443,8 +8651,11 @@ final class WorkspaceViewModel {
         // text/markdown/html) are at risk here — .pdf/.png/.jpeg always render from the
         // live PDF and never claimed to preserve a non-PDF original, so they proceed
         // unaffected (`sourceFormat(for:)` returns nil for them).
-        if sourceFormat(for: format) != nil {
+        if let target = sourceFormat(for: format) {
             for member in document.workspace.documents {
+                if member.discardedSourceFormat == target {
+                    throw ExportBuildError.pdfOnlyEditsCannotMap(memberName: member.displayName)
+                }
                 if let originDescription = fidelityDeclinedOriginDescription(for: member) {
                     throw ExportBuildError.originFormatHasNoSourcePayload(
                         memberName: member.displayName,
@@ -8563,25 +8774,26 @@ final class WorkspaceViewModel {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    // Keep conversions and same-format export on the same page-order contract.
+    // A combined export may contain several independently compatible members.
+    private func sourceLayoutMatches(_ member: MemberDocument, payload: SourceDocumentPayload) -> Bool {
+        guard payload.sourceLayoutChanged != true,
+              payload.renderedPageCount == nil || payload.renderedPageCount == member.pageRefs.count else {
+            return false
+        }
+        let pages = document.workspace.pageOrder.filter { $0.memberDocId == member.id }
+        return pages.map(\.id) == member.pageRefs && pages.enumerated().allSatisfy {
+            $0.element.sourcePageIndex == $0.offset
+        }
+    }
+
     private func sourcePayloadCanRepresentCurrentPDF(member: MemberDocument, payload: SourceDocumentPayload) -> Bool {
         guard document.workspace.documents.count == 1,
               document.workspace.signatures.isEmpty,
               !document.workspace.hasActiveDecorations,
-              document.workspace.pageOrder.map(\.id) == member.pageRefs else {
+              document.workspace.pageOrder.count == member.pageRefs.count,
+              sourceLayoutMatches(member, payload: payload) else {
             return false
-        }
-
-        if let renderedPageCount = payload.renderedPageCount,
-           renderedPageCount != member.pageRefs.count {
-            return false
-        }
-
-        for (expectedSourcePageIndex, pageRefID) in member.pageRefs.enumerated() {
-            guard let pageRef = document.workspace.pageOrder.first(where: { $0.id == pageRefID }),
-                  pageRef.memberDocId == member.id,
-                  pageRef.sourcePageIndex == expectedSourcePageIndex else {
-                return false
-            }
         }
 
         guard let loaded = loadedPDFs.first(where: { $0.0.id == member.id }) else {
@@ -9004,8 +9216,11 @@ final class WorkspaceViewModel {
             }
 
             let memberAttributed: NSMutableAttributedString
-            if let payload = document.sourcePayloads[member.id],
-               let attributed = payload.attributedString()?.mutableCopy() as? NSMutableAttributedString {
+            let payload = document.sourcePayloads[member.id]
+            if let payload, !sourceLayoutMatches(member, payload: payload) {
+                throw ExportBuildError.pdfOnlyEditsCannotMap(memberName: member.displayName)
+            }
+            if let attributed = payload?.attributedString()?.mutableCopy() as? NSMutableAttributedString {
                 memberAttributed = attributed
             } else {
                 memberAttributed = NSMutableAttributedString(string: text(from: item.1), attributes: bodyAttributes)
@@ -9570,7 +9785,7 @@ final class WorkspaceViewModel {
                   let localIndex = localIndex(ref: ref, memberIndex: lookup.documentIndex) else { return false }
             if liveDataByMemberID[ref.memberDocId] == nil {
                 guard let previousLive = document.memberPDFData[ref.memberDocId],
-                      let serializedLive = PDFSerializer.data(from: lookup.pdf),
+                      let serializedLive = PDFFormSupport.serializedMemberData(from: lookup.pdf),
                       let interactiveData = QPDFService.replacingInteractiveState(
                         in: previousLive,
                         from: serializedLive
@@ -9904,6 +10119,7 @@ final class WorkspaceViewModel {
             clearObjectSelection()
         }
 
+        discardSourceAfterPageRemoval(at: lookup.documentIndex)
         // Drop empty member
         if document.workspace.documents[lookup.documentIndex].pageRefs.isEmpty {
             loadedPDFs.remove(at: lookup.loadedIndex)
@@ -9930,6 +10146,15 @@ final class WorkspaceViewModel {
         PetBuddyHook.trigger(.delete)
     }
 
+    // Only Undo may keep removed text. Remember its format to prevent a silent
+    // fallback to flattened PDF text even after duplicating a page or reopening.
+    private func discardSourceAfterPageRemoval(at index: Int) {
+        let id = document.workspace.documents[index].id
+        if let format = document.sourcePayloads.removeValue(forKey: id)?.format {
+            document.workspace.documents[index].discardedSourceFormat = format
+        }
+    }
+
     func deletePages(_ refs: [PageRef]) {
         guard canPerformMutatingAction() else { return }
         let uniqueIDs = Set(refs.map(\.id))
@@ -9944,6 +10169,7 @@ final class WorkspaceViewModel {
             lookup.pdf.removePage(at: localIdx)
             document.workspace.pageOrder.removeAll { $0.id == ref.id }
             document.workspace.documents[lookup.documentIndex].pageRefs.removeAll { $0 == ref.id }
+            discardSourceAfterPageRemoval(at: lookup.documentIndex)
             document.workspace.pageEditStates.removeAll { $0.pageRefID == ref.id }
             document.workspace.objectEditStates.removeAll { $0.pageRefID == ref.id }
             clearCommentAnchors(forRemovedPageRefIDs: [ref.id])
@@ -10608,6 +10834,26 @@ final class WorkspaceViewModel {
               let sourceBytes = document.memberPDFData[ref.memberDocId],
               let targetBytes = document.memberPDFData[targetRef.memberDocId] else { return false }
 
+        // Cross-member rebasing adopts baked bytes for both whole members. Retained text
+        // operations would then lose their pristine original, including on stationary siblings.
+        guard !memberHasTextEdits(ref.memberDocId), !memberHasTextEdits(targetRef.memberDocId) else {
+            showEditMessage(L10n.string("status.pageMove.committedTextEdits"), severity: .warning)
+            return false
+        }
+
+        // The source catalog is removed with its last page. Only proven attachment-catalog
+        // absence is safe; a best-effort inventory can omit malformed or deep trees.
+        if sourceLookup.pdf.pageCount == 1 {
+            guard let catalogIsAbsent = AttachmentsService.attachmentCatalogIsAbsent(in: sourceBytes) else {
+                showEditMessage(L10n.string("status.pageMove.attachmentCheckFailed"), severity: .warning)
+                return false
+            }
+            guard catalogIsAbsent else {
+                showEditMessage(L10n.string("status.pageMove.lastPageAttachments"), severity: .warning)
+                return false
+            }
+        }
+
         // PDFKit cross-document insertion cannot retain a valid field graph. Refuse before
         // even capturing a snapshot (which reconciles live values), including forms on pages
         // that stay behind and newly added widgets not yet present in the canonical bytes.
@@ -10872,27 +11118,6 @@ final class WorkspaceViewModel {
             previousDepth = result[index].depth
         }
         return result
-    }
-
-    /// Export-time resolution of the override: each anchor becomes its position in the
-    /// concatenated export page list (`pageOrder` mirrors the member-by-member assembly).
-    /// Anchors whose page was deleted drop out — a dangling bookmark is worse than a
-    /// missing one, same rule as `PDFOutlineBuilder`.
-    private func overrideOutlineNodesForExport() -> [PDFOutlineReader.OutlineNode] {
-        guard let override = document.workspace.outlineOverride else { return [] }
-        let indexByRefID = Dictionary(
-            document.workspace.pageOrder.enumerated().map { ($0.element.id, $0.offset) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        return override.compactMap { node in
-            guard let pageIndex = indexByRefID[node.pageRefID] else { return nil }
-            return PDFOutlineReader.OutlineNode(
-                title: node.title,
-                depth: node.depth,
-                localPageIndex: pageIndex,
-                hasChildren: false
-            )
-        }
     }
 
     // MARK: - TOC synthesis

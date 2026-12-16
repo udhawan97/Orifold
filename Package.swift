@@ -13,7 +13,7 @@ let package = Package(
         .package(path: "Packages/QPDFBinary"),
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
         .package(url: "https://github.com/apple/swift-asn1.git", from: "1.0.0"),
-        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.0.0")
+        .package(path: "Packages/swift-certificates")
     ],
     targets: [
         .executableTarget(
@@ -47,7 +47,8 @@ let package = Package(
         .testTarget(
             name: "OrifoldTests",
             dependencies: ["Orifold"],
-            path: "Tests/OrifoldTests"
+            path: "Tests/OrifoldTests",
+            resources: [.copy("Support/legacy-sha1.pdf")]
         )
     ]
 )

@@ -173,9 +173,33 @@ private struct RecentsLifecycleModifier: ViewModifier {
 }
 
 struct ContentView: View {
-    var document: WorkspaceDocument
-    var fileURL: URL?
-    @State private var viewModel: WorkspaceViewModel
+    // SwiftUI constructs temporary View values on document changes. Only the
+    // installed session should initialize a model and register its save providers.
+    private final class Session: ObservableObject {
+        let model: WorkspaceViewModel
+
+        init(_ document: WorkspaceDocument) {
+            model = WorkspaceViewModel(document: document)
+        }
+    }
+
+    @StateObject private var session: Session
+    private let fileURL: URL?
+
+    init(document: WorkspaceDocument, fileURL: URL? = nil) {
+        _session = StateObject(wrappedValue: Session(document))
+        self.fileURL = fileURL
+    }
+
+    var body: some View {
+        WorkspaceContent(document: session.model.document, fileURL: fileURL, viewModel: session.model)
+    }
+}
+
+private struct WorkspaceContent: View {
+    let document: WorkspaceDocument
+    let fileURL: URL?
+    @Bindable var viewModel: WorkspaceViewModel
     @State private var showInspector = false
     @State private var inspectorTab: InspectorView.Tab = .info
     @State private var showTOC = false
@@ -216,12 +240,6 @@ struct ContentView: View {
 
     @State private var didSeedResumePage = false
 
-    init(document: WorkspaceDocument, fileURL: URL? = nil) {
-        self.document = document
-        self.fileURL = fileURL
-        _viewModel = State(initialValue: WorkspaceViewModel(document: document))
-    }
-
     private func recordRecentOpenIfNeeded() {
         guard let fileURL, !viewModel.memberDocuments.isEmpty else { return }
         // `RecentsLifecycleModifier` calls this from three separate hooks, so seed
@@ -250,18 +268,12 @@ struct ContentView: View {
         )
     }
 
-    // Undo/Redo availability drives the toolbar buttons off the view model's own undo manager
-    // (the one every edit registers on), and reads `structureRevision` so the buttons re-evaluate
-    // after AppKit-driven object-edit commits, which don't otherwise trigger a SwiftUI refresh —
-    // that gap is what left Undo/Redo stuck disabled after a move/resize/delete on the canvas.
     private var undoAvailable: Bool {
-        _ = viewModel.structureRevision
-        return viewModel.undoManager?.canUndo == true
+        viewModel.commandUndoManager?.canUndo == true
     }
 
     private var redoAvailable: Bool {
-        _ = viewModel.structureRevision
-        return viewModel.undoManager?.canRedo == true
+        viewModel.commandUndoManager?.canRedo == true
     }
 
     var body: some View {
@@ -479,7 +491,7 @@ struct ContentView: View {
         }
         .popover(isPresented: $showTOC, arrowEdge: .top) {
             TOCView(viewModel: viewModel) { pageIndex in
-                NotificationCenter.default.post(name: .orifoldJumpToPageIndex, object: pageIndex)
+                NotificationCenter.default.postWorkspaceCommand(.orifoldJumpToPageIndex, to: viewModel, payload: pageIndex)
                 showTOC = false
             }
             .environmentObject(languageManager)

@@ -235,13 +235,8 @@ jobs:
           fi
           codesign --verify --deep --strict "$app" || { echo "::error::codesign verify failed"; exit 1; }
 
-          # Launch smoke: the crash we guard against is a fatalError at launch, which
-          # exits within milliseconds via a signal (SIGTRAP/SIGABRT/SIGSEGV). A healthy
-          # app keeps running until we stop it. A headless CI session can also make a
-          # GUI app exit early for benign reasons (no window server), so ONLY a
-          # signal-coded exit is treated as a failure — other early exits log a warning
-          # but don't block the release, since the structural gates above already prove
-          # the resource bundle shipped.
+          # Preserve diagnostics before failing a nonzero exit, including exec errors.
+          # A clean early exit in a headless session cannot confirm a GUI launch.
           "$app/Contents/MacOS/Orifold" >"$smoke/out.log" 2>&1 &
           pid=$!
           sleep 8
@@ -250,14 +245,22 @@ jobs:
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
           else
-            wait "$pid" 2>/dev/null; code=$?
+            if wait "$pid" 2>/dev/null; then
+              code=0
+            else
+              code=$?
+            fi
             echo "----- launch output -----"
             cat "$smoke/out.log" || true
             if [[ $code -gt 128 ]]; then
               echo "::error::App crashed at launch with signal exit code $code (128+signal)"
               exit 1
             fi
-            echo "::warning::App exited early (code $code) without a crash signal — likely the headless CI session, not a crash. Structural bundle checks passed."
+            if [[ $code -ne 0 ]]; then
+              echo "::error::App exited early (code $code)"
+              exit 1
+            fi
+            echo "::warning::App exited early (code $code). Native launch remains unverified."
           fi
 
       - name: Prepare tagged release notes
