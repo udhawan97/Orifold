@@ -1,7 +1,26 @@
 ---
 title: "v0.12.3 — Keep edits with the right document"
-description: Safeguards for annotations in two windows, reordered source files and moves between PDFs.
+description: More precise inline edits, clearer signature checks and safer page moves and exports.
 ---
+
+## Changing a word
+
+If you change “east” to “west”, the rest of the line should start where it
+did before. Orifold uses the original letter position and baseline when
+it can read them on a single horizontal, left-aligned line. The position
+survives a second edit, saving and PDF export.
+
+You can still move and resize the box. Check the result when a font is
+substituted or a longer sentence wraps. Edits can leave the old text
+extractable. Use [Redact](/Orifold/edit/redact/) for sensitive information.
+
+## Checking an older signature
+
+A PDF with a SHA-1 signature still opens. The inspector shows **SHA-1 unsupported**
+and leaves identity trust unavailable. This message alone cannot tell you
+whether the file changed. Ask the sender to sign a new copy with SHA-256
+if you need to verify it. A valid signature and a trusted identity remain
+separate checks.
 
 ## Working in two windows
 

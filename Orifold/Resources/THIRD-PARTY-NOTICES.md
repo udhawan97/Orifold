@@ -315,6 +315,10 @@ This product contains derivations of various scripts from Swift OpenAPI Generato
 
 ## Swift Certificates NOTICE
 
+Orifold includes Swift Certificates 1.19.2 with local changes to reject SHA-1
+signatures. The source distribution records the upstream revision and changes
+in `Packages/swift-certificates/README.md`.
+
                             The SwiftCertificates Project
                             =====================
 

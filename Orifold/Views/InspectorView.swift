@@ -411,9 +411,7 @@ private struct InspectorSignatureValidationSection: View {
             signatureVerdictRow(
                 label: L10n.string("signature.validation.integrity.label", locale: locale),
                 value: integrityText(item.report.integrity),
-                color: item.report.integrity == .valid
-                    ? Color.dsAnnotationSage
-                    : Color.dsAnnotationCoral
+                color: integrityColor(item.report.integrity)
             )
             signatureVerdictRow(
                 label: L10n.string("signature.validation.trust.label", locale: locale),
@@ -474,12 +472,19 @@ private struct InspectorSignatureValidationSection: View {
     }
 
     private func integrityText(_ verdict: PDFSignatureIntegrityVerdict) -> String {
-        L10n.string(
-            verdict == .valid
-                ? "signature.validation.integrity.valid"
-                : "signature.validation.integrity.invalid",
-            locale: locale
-        )
+        switch verdict {
+        case .valid: return L10n.string("signature.validation.integrity.valid", locale: locale)
+        case .invalid: return L10n.string("signature.validation.integrity.invalid", locale: locale)
+        case .unsupportedSHA1: return L10n.string("signature.validation.integrity.unsupportedSHA1", locale: locale)
+        }
+    }
+
+    private func integrityColor(_ verdict: PDFSignatureIntegrityVerdict) -> Color {
+        switch verdict {
+        case .valid: return Color.dsAnnotationSage
+        case .invalid: return Color.dsAnnotationCoral
+        case .unsupportedSHA1: return Color.dsTextSecondary
+        }
     }
 
     private func trustText(_ verdict: PDFSignatureTrustVerdict) -> String {

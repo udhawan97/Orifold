@@ -89,6 +89,9 @@ network access. It does not enforce a per-host network allowlist. [Read the priv
 
 ## Current limits
 
+- **Inline text.** A word change on a supported horizontal line now keeps the original starting position. Check the exported copy for wrapping, font substitutions and complex layouts. Use Redact to remove sensitive text.
+- **Digital signatures.** Orifold labels legacy SHA-1 signatures as unsupported and leaves identity trust unavailable. Ask the signer for a fresh SHA-256 signature if you need to verify the document.
+
 - **Incoming attachments:** the preferred PDF import path removes existing embedded files during hardening; a compatibility fallback can retain them. Keep the original and extract needed files before import, then deliberately add them through **Inspector → Attachments**. Check the resulting inventory. Attachments added in Orifold survive normal save/export; **Sanitize for sharing** removes them.
 - **Forms:** page moves between source documents refuse form-bearing input before mutation. Reader Mode form-answer serialization remains under investigation; reopen a saved copy and verify answers before relying on it. [Form limits](https://udhawan97.github.io/Orifold/fill-sign/forms/#current-limits).
 - **Page moves:** cross-document moves refuse affected sources with committed inline-text edits. A source’s final page also stays put when its attachment catalog is present or its absence cannot be verified. Other document-level catalog transfer remains unverified; keep originals and inspect the output. [Page-move boundaries](https://udhawan97.github.io/Orifold/import/organize-pages/#preserve-source-documents).

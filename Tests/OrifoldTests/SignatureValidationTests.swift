@@ -116,6 +116,7 @@ final class SignatureValidationTests: XCTestCase {
         let report = try XCTUnwrap(reports.first)
 
         XCTAssertEqual(report.integrity, .invalid)
+        XCTAssertEqual(report.trust, .unavailable)
         XCTAssertEqual(report.coverage, .entireDocument)
     }
 
@@ -219,6 +220,27 @@ final class SignatureValidationTests: XCTestCase {
             .invalid
         )
         XCTAssertThrowsError(try PDFByteRangeCalculator.digestInput(pdf: pdf, range: overflowing))
+    }
+
+    func testLegacySignatureIsUnsupportedEvenWhenMetadataCannotParseV3() async throws {
+        // Detached RSA/SHA-1 with a disposable self-signed certificate. The original
+        // signature verifies independently. No private key or Keychain is needed.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/legacy-sha1.pdf")
+        let signed = try Data(contentsOf: url)
+        let dictionary = try XCTUnwrap(QPDFService.signatureDictionaries(in: signed).first)
+        let range = try XCTUnwrap(dictionary.byteRange)
+        var legacyV3 = signed
+        let version = try XCTUnwrap(legacyV3.range(
+            of: Data("020101".utf8), in: range.beforeLength..<(range.beforeLength + 160)))
+        legacyV3[version.upperBound - 1] = UInt8(ascii: "3")
+        for data in [signed, legacyV3] {
+            let reports = await PDFSignatureValidationService.validate(pdf: data)
+            let report = try XCTUnwrap(reports.first)
+            XCTAssertEqual(report.integrity, .unsupportedSHA1)
+            XCTAssertEqual(report.trust, .unavailable)
+            XCTAssertEqual(report.coverage, .entireDocument)
+        }
     }
 
     func testSignedDataV3StillReachesPinnedCMSVerifier() async throws {

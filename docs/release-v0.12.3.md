@@ -7,6 +7,13 @@ Release title: `v0.12.3 Orifold — Keep edits with the right document`
 This maintenance update focuses on document safety when you switch windows,
 rearrange pages or export a file. Orifold remains a beta for macOS 14 and later.
 
+- Changing a word on a detected, left-aligned horizontal line keeps the first
+  letter and baseline in place when Orifold can read the original position.
+  This also works when you edit the line again. Moving or resizing a box
+  yourself still takes precedence.
+- Orifold now rejects SHA-1 for digital signatures. You can still open older
+  PDFs. “SHA-1 unsupported” means Orifold cannot verify the signature or
+  confirm the signer. It does not establish that someone changed the file.
 - Editing a note, deleting it or undoing a change stays with the owning workspace.
   Undo and Redo follow annotation changes without requiring a window switch.
   Tabbing to a form field clears the previous selection so Delete cannot

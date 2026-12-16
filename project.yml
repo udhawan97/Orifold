@@ -27,8 +27,7 @@ packages:
     url: https://github.com/apple/swift-asn1.git
     from: 1.0.0
   swift-certificates:
-    url: https://github.com/apple/swift-certificates.git
-    from: 1.0.0
+    path: Packages/swift-certificates
 
 targets:
   Orifold:
