@@ -95,6 +95,46 @@ final class SourceDocumentRoundTripTests: XCTestCase {
                       "editable Save must retain the preexisting rendered-page-count exclusion")
     }
 
+    func testReorderedSourceRefusesRichExportEvenWithDifferentTargetFormat() throws {
+        let (viewModel, _) = try reorderedTextViewModel()
+        for format in [WorkspaceExportFormat.rtf, .word, .odt, .legacyWord] {
+            XCTAssertThrowsError(try viewModel.dataForWorkspaceExport(as: format)) { error in
+                guard case WorkspaceViewModel.ExportBuildError.pdfOnlyEditsCannotMap = error else {
+                    return XCTFail("Expected layout refusal for \(format), got \(error)")
+                }
+            }
+        }
+    }
+
+    func testDeletedPageCannotReturnInEditableSourceWhenDuplicateRestoresCount() throws {
+        for bulk in [false, true] {
+            let (viewModel, source) = try multipageTextViewModel()
+            let refs = viewModel.document.workspace.pageOrder
+            let first = try XCTUnwrap(refs.first)
+            let undo = UndoManager()
+            undo.groupsByEvent = false
+            viewModel.undoManager = undo
+            undo.beginUndoGrouping()
+            if bulk {
+                viewModel.deletePages([first])
+            } else {
+                viewModel.deletePage(first)
+            }
+            undo.endUndoGrouping()
+            XCTAssertEqual(viewModel.document.workspace.pageOrder.count, refs.count - 1)
+            undo.undo()
+            XCTAssertEqual(try viewModel.dataForWorkspaceExport(as: .text), source)
+            undo.redo()
+            let survivor = try XCTUnwrap(viewModel.document.workspace.pageOrder.first)
+            undo.beginUndoGrouping()
+            viewModel.duplicatePages([survivor])
+            undo.endUndoGrouping()
+            XCTAssertEqual(viewModel.document.workspace.pageOrder.count, refs.count)
+            let reopened = try savedReopen(viewModel)
+            XCTAssertTrue(reopened.document.sourcePayloads.isEmpty, "Deleted source survived, bulk=\(bulk)")
+        }
+    }
+
     func testReorderedThenRedactedTextSaveDoesNotReembedOriginalSource() throws {
         let (viewModel, _) = try reorderedTextViewModel()
         let ref = try XCTUnwrap(viewModel.document.workspace.pageOrder.first)

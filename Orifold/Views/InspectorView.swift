@@ -2710,6 +2710,20 @@ private struct InspectorTextEditRow: View {
     }
 }
 
+enum InspectorAnnotationLabel {
+    static func title(for type: String?, locale: Locale) -> String {
+        switch type {
+        case "Highlight": return L10n.string("inspector.annotationType.highlight.label", locale: locale)
+        case "Text":      return L10n.string("inspector.annotationType.note.label", locale: locale)
+        case "Ink":       return L10n.string("inspector.annotationType.ink.label", locale: locale)
+        case "FreeText":  return L10n.string("inspector.annotationType.textBox.label", locale: locale)
+        case "Underline": return L10n.string("inspector.annotationType.underline.label", locale: locale)
+        case "StrikeOut": return L10n.string("inspector.annotationType.strikeout.label", locale: locale)
+        default:          return type ?? L10n.string("inspector.annotationType.generic.label", locale: locale)
+        }
+    }
+}
+
 private struct InspectorEditingDetails: View {
     var ann: PDFAnnotation
     // Read so SwiftUI re-invokes `body` when the app language changes.
@@ -2729,7 +2743,7 @@ private struct InspectorEditingDetails: View {
             }
 
             InspectorDetailLine(label: L10n.string("inspector.editingDetails.type.label", locale: locale),
-                                value: ann.type ?? L10n.string("inspector.annotationType.generic.label", locale: locale))
+                                value: InspectorAnnotationLabel.title(for: ann.type, locale: locale))
             InspectorDetailLine(label: L10n.string("inspector.editingDetails.bounds.label", locale: locale),
                                 value: "\(Int(ann.bounds.width)) x \(Int(ann.bounds.height))")
             if let font = ann.font {
@@ -2802,18 +2816,6 @@ private struct InspectorAnnotationRow: View {
         ann.type == "Text" || ann.type == "FreeText"
     }
 
-    private var typeLabel: String {
-        switch ann.type {
-        case "Highlight": return L10n.string("inspector.annotationType.highlight.label", locale: locale)
-        case "Text":      return L10n.string("inspector.annotationType.note.label", locale: locale)
-        case "Ink":       return L10n.string("inspector.annotationType.ink.label", locale: locale)
-        case "FreeText":  return L10n.string("inspector.annotationType.textBox.label", locale: locale)
-        case "Underline": return L10n.string("inspector.annotationType.underline.label", locale: locale)
-        case "StrikeOut": return L10n.string("inspector.annotationType.strikeout.label", locale: locale)
-        default:          return ann.type ?? L10n.string("inspector.annotationType.generic.label", locale: locale)
-        }
-    }
-
     private var icon: String {
         switch ann.type {
         case "Highlight": return "highlighter"
@@ -2835,7 +2837,7 @@ private struct InspectorAnnotationRow: View {
                         .frame(width: 16)
                         .padding(.top, 2)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(typeLabel)
+                        Text(InspectorAnnotationLabel.title(for: ann.type, locale: locale))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color.dsTextPrimary)
                         if let contents = ann.contents, !contents.isEmpty {

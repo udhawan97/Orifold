@@ -1,0 +1,36 @@
+# v0.12.3 — Keep edits with the right document
+
+Release title: `v0.12.3 Orifold — Keep edits with the right document`
+
+## Release Notes
+
+This maintenance update focuses on document safety when you switch windows,
+rearrange pages or export a file. Orifold remains a beta for macOS 14 and later.
+
+- Editing a note, deleting it or undoing a change stays with the owning workspace.
+  The inspector and annotation editors follow the selected language.
+- Rich-text export stops if it would restore the old page order. Use PDF to keep
+  the visible order, or undo the move before exporting to the original format.
+- Deleting a page and duplicating another no longer puts the original source
+  back into an editable save just because the page counts match.
+- Save and Export use the same bookmark overrides. Page moves between documents
+  stop if forms, committed text edits or an unverified final-page attachment
+  catalog would put the content at risk.
+
+## Installation and recovery
+
+Keep a copy of your originals. Follow the [installation guide](https://github.com/udhawan97/Orifold#install)
+or use the Mac download attached to the release. Compare the disk image with
+its matching SHA-256 file before opening. To roll back, keep documents made with
+this version separate and use the [previous build](https://github.com/udhawan97/Orifold/releases/tag/v0.12.2).
+
+## Known limits
+
+Check saved form answers in a second viewer before submission. Visual text
+replacement can leave the original searchable. Use the dedicated redaction
+tool and inspect sensitive output. Keep source files when moving a document’s
+last page. Transfer of all document-level metadata is unverified.
+
+The standard distribution uses ad-hoc signing unless a Developer ID is configured.
+macOS may require approval at first launch. A valid local signature alone does
+not establish Apple notarization.

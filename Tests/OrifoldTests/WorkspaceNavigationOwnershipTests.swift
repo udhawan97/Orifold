@@ -165,6 +165,21 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         XCTAssertFalse(secondUndo.canUndo)
     }
 
+    func testInternalStampCannotBeSelectedForUserDeletion() throws {
+        let (viewModel, stamp, undo) = try makeWorkspace(type: .freeText)
+        let page = try XCTUnwrap(stamp.page)
+        stamp.setValue("fixture", forAnnotationKey: PDFAnnotationKey(rawValue: BakeStamp.annotationKey))
+        XCTAssertTrue(BakeStamp.isStamp(stamp))
+        XCTAssertFalse(viewModel.ownsAnnotation(stamp))
+        viewModel.selectedAnnotation = stamp
+        let modified = viewModel.document.workspace.modifiedAt
+        viewModel.deleteSelectedAnnotation()
+        XCTAssertTrue(page.annotations.contains { $0 === stamp })
+        XCTAssertNil(viewModel.selectedAnnotation)
+        XCTAssertEqual(viewModel.document.workspace.modifiedAt, modified)
+        XCTAssertFalse(undo.canUndo)
+    }
+
     func testOwnedAnnotationCallbackSelectsAndDeletesWithIndependentUndo() throws {
         let (first, note, undo) = try makeWorkspace()
         let (second, secondNote, _) = try makeWorkspace()

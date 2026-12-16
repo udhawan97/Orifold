@@ -1,0 +1,35 @@
+---
+title: "v0.12.3 — Keep edits with the right document"
+description: Safeguards for annotations in two windows, reordered source files and moves between PDFs.
+---
+
+## Working in two windows
+
+Open two documents side by side. Editing or deleting a note should affect only
+the window that owns it. After a page move, Undo follows that note on its
+current page. The inspector and editor use the selected app language.
+
+## Saving a rearranged document
+
+If you move page three to the front, a rich-text conversion could recreate the
+original order. Orifold now stops that conversion. [Export a PDF](/Orifold/export/export-save/)
+to preserve the visible order, or undo the change to recover source export.
+Deleting a page and duplicating another can restore the original page count.
+An editable save now keeps the deleted source out of that file.
+
+## When a move stops
+
+For [moves between documents](/Orifold/import/organize-pages/), check both
+documents for forms and committed text edits. Moving the final page also requires
+checking the source for embedded attachments. Keep the originals and verify
+bookmarks and attachments after export.
+
+## Before sharing
+
+Reopen a copy in another viewer to check form answers. Visual text replacement
+can leave searchable text behind. Use redaction for sensitive material and
+verify the output.
+
+These notes describe the source version. Check the
+[published downloads and checksums](https://github.com/udhawan97/Orifold/releases/latest)
+for availability.

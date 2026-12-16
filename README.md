@@ -59,9 +59,9 @@ The app supports **English, Español, Français, हिन्दी, 日本語, 
 The documentation is currently in English. [Browse the complete guide](https://udhawan97.github.io/Orifold/get-started/workflows/).
 
 <p align="center">
-  <a href="docs/assets/screenshots/workspace-v0-12-2.png"><img src="docs/assets/screenshots/workspace-v0-12-2.png" alt="Current Orifold source build with the bundled My Lord Bag of Rice sample, expanded page thumbnails, editing toolbar, and PDF canvas" width="880"></a>
+  <a href="docs/assets/screenshots/workspace-v0-12-2.png"><img src="docs/assets/screenshots/workspace-v0-12-2.png" alt="Orifold 0.12.2 source build with the bundled My Lord Bag of Rice sample, expanded page thumbnails, editing toolbar, and PDF canvas" width="880"></a>
 </p>
-<p align="center"><sub>Actual source-build capture, using the bundled fictional sample. See <a href="docs/assets/MEDIA_MANIFEST.md">capture provenance</a>.</sub></p>
+<p align="center"><sub>Captured during development of 0.12.2 using the bundled fictional sample. See <a href="docs/assets/MEDIA_MANIFEST.md">capture details</a>.</sub></p>
 
 ## Your first PDF
 
@@ -167,7 +167,7 @@ local system frameworks; read the [release gate](https://udhawan97.github.io/Ori
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [Domain vocabulary](CONTEXT.md)
 - [Architecture](https://udhawan97.github.io/Orifold/developers/architecture/) · [Roadmap](https://udhawan97.github.io/Orifold/developers/roadmap/)
-- [Release notes](https://udhawan97.github.io/Orifold/releases/) · [Source changelog](docs/release-v0.12.2.md)
+- [Release notes](https://udhawan97.github.io/Orifold/releases/) · [Source changelog](docs/release-v0.12.3.md)
 
 </details>
 

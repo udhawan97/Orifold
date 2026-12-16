@@ -135,6 +135,20 @@ final class LocalizationCoverageTests: XCTestCase {
     }
 
     @MainActor
+    func testInspectorAnnotationTypesUseTheCatalogInEveryAppLanguage() throws {
+        let catalog = try loadCatalog()
+        let types = ["Text": "note", "FreeText": "textBox", "Highlight": "highlight",
+                     "Ink": "ink", "Underline": "underline", "StrikeOut": "strikeout"]
+        for language in ["en"] + Self.supportedLanguages {
+            let locale = Locale(identifier: language)
+            for (type, name) in types {
+                let key = "inspector.annotationType.\(name).label"
+                let expected = try XCTUnwrap(catalog.strings[key]?.localizations[language]?.stringUnit?.value)
+                XCTAssertEqual(InspectorAnnotationLabel.title(for: type, locale: locale), expected, "\(language) \(type)")
+            }
+        }
+    }
+
     func testAnnotationDetailCopyResolvesWithinConservativeWidthBudgetsInEveryAppLanguage() throws {
         let catalog = try loadCatalog()
         let labels = ["type", "bounds", "font", "mode"].map { "inspector.editingDetails.\($0).label" }

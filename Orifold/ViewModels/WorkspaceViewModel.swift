@@ -2626,7 +2626,7 @@ final class WorkspaceViewModel {
 
     func ownsAnnotation(_ annotation: PDFAnnotation) -> Bool {
         guard let page = annotation.page,
-              page.annotations.contains(where: { $0 === annotation }) else { return false }
+              BakeStamp.userAnnotations(on: page).contains(where: { $0 === annotation }) else { return false }
         return loadedPDFs.contains { _, pdf in
             (0..<pdf.pageCount).contains { pdf.page(at: $0) === page }
         }
@@ -2635,7 +2635,7 @@ final class WorkspaceViewModel {
     /// PDFKit objects are replaced by replay and order undo. Only a persisted annotation
     /// identity together with a stable PageRef may cross that boundary in an undo closure.
     private func annotationUndoTarget(for annotation: PDFAnnotation) -> AnnotationUndoTarget? {
-        guard let page = annotation.page else { return nil }
+        guard !BakeStamp.isStamp(annotation), let page = annotation.page else { return nil }
         for (member, pdf) in loadedPDFs {
             guard let localIndex = (0..<pdf.pageCount).first(where: { pdf.page(at: $0) === page }),
                   member.pageRefs.indices.contains(localIndex) else { continue }
@@ -2654,7 +2654,7 @@ final class WorkspaceViewModel {
     }
 
     private func annotationUndoMatches(_ target: AnnotationUndoTarget, on page: PDFPage) -> [PDFAnnotation] {
-        page.annotations.filter {
+        BakeStamp.userAnnotations(on: page).filter {
             $0.value(forAnnotationKey: Self.annotationIdentityKey) as? String == target.annotationID
         }
     }
@@ -8620,26 +8620,26 @@ final class WorkspaceViewModel {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
-    private func sourcePayloadCanRepresentCurrentPDF(member: MemberDocument, payload: SourceDocumentPayload) -> Bool {
+    // Keep conversions and same-format export on the same page-order contract.
+    // A combined export may contain several independently compatible members.
+    private func sourceLayoutMatches(_ member: MemberDocument, payload: SourceDocumentPayload) -> Bool {
         guard payload.sourceLayoutChanged != true,
-              document.workspace.documents.count == 1,
+              payload.renderedPageCount == nil || payload.renderedPageCount == member.pageRefs.count else {
+            return false
+        }
+        let pages = document.workspace.pageOrder.filter { $0.memberDocId == member.id }
+        return pages.map(\.id) == member.pageRefs && pages.enumerated().allSatisfy {
+            $0.element.sourcePageIndex == $0.offset
+        }
+    }
+
+    private func sourcePayloadCanRepresentCurrentPDF(member: MemberDocument, payload: SourceDocumentPayload) -> Bool {
+        guard document.workspace.documents.count == 1,
               document.workspace.signatures.isEmpty,
               !document.workspace.hasActiveDecorations,
-              document.workspace.pageOrder.map(\.id) == member.pageRefs else {
+              document.workspace.pageOrder.count == member.pageRefs.count,
+              sourceLayoutMatches(member, payload: payload) else {
             return false
-        }
-
-        if let renderedPageCount = payload.renderedPageCount,
-           renderedPageCount != member.pageRefs.count {
-            return false
-        }
-
-        for (expectedSourcePageIndex, pageRefID) in member.pageRefs.enumerated() {
-            guard let pageRef = document.workspace.pageOrder.first(where: { $0.id == pageRefID }),
-                  pageRef.memberDocId == member.id,
-                  pageRef.sourcePageIndex == expectedSourcePageIndex else {
-                return false
-            }
         }
 
         guard let loaded = loadedPDFs.first(where: { $0.0.id == member.id }) else {
@@ -9062,8 +9062,11 @@ final class WorkspaceViewModel {
             }
 
             let memberAttributed: NSMutableAttributedString
-            if let payload = document.sourcePayloads[member.id],
-               let attributed = payload.attributedString()?.mutableCopy() as? NSMutableAttributedString {
+            let payload = document.sourcePayloads[member.id]
+            if let payload, !sourceLayoutMatches(member, payload: payload) {
+                throw ExportBuildError.pdfOnlyEditsCannotMap(memberName: member.displayName)
+            }
+            if let attributed = payload?.attributedString()?.mutableCopy() as? NSMutableAttributedString {
                 memberAttributed = attributed
             } else {
                 memberAttributed = NSMutableAttributedString(string: text(from: item.1), attributes: bodyAttributes)
@@ -9962,6 +9965,9 @@ final class WorkspaceViewModel {
             clearObjectSelection()
         }
 
+        // The original source includes removed text even if a later duplicate restores
+        // the page count. Only the Undo snapshot may keep that source.
+        document.sourcePayloads.removeValue(forKey: ref.memberDocId)
         // Drop empty member
         if document.workspace.documents[lookup.documentIndex].pageRefs.isEmpty {
             loadedPDFs.remove(at: lookup.loadedIndex)
@@ -10032,6 +10038,7 @@ final class WorkspaceViewModel {
         // frozen object-edit base still has the old indices, so it must move to the post-delete
         // bytes (members dropped entirely above already had their base removed).
         for memberID in Set(orderedRefs.map(\.memberDocId)) {
+            document.sourcePayloads.removeValue(forKey: memberID)
             guard realignCanonicalReplayBaseAfterStructuralChange(memberID: memberID) else {
                 restore(snapshot, registersInverse: false)
                 showEditWarning(.serializationFailed)

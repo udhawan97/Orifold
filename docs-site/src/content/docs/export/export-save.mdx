@@ -28,6 +28,18 @@ import Figure from '../../../components/Figure.astro';
 
 <Figure src="/Orifold/assets/gifs/export-save-confirmation.png" alt="The Export dialog: Format set to PDF (.pdf), with Protect with password, Reduce file size, and Sanitize for sharing checkboxes, and Cancel / Export buttons." caption="The Export dialog — pick a format, toggle protection, compression, or sanitize, then Export." />
 
+## After you move or remove pages
+
+Suppose you import a three-page text file, move the last page to the front, and
+then need a copy in that order. Choose **PDF** and reopen the result. Orifold
+refuses a source or rich-text conversion when it would reuse the old order.
+Undo the move to recover the original layout for a source export.
+
+Deleting a page removes that member’s original source from the next editable save.
+Duplicating another page to restore the page count won’t bring the deleted source
+back. Keep the input file if you need its original formatting. For sensitive
+material, use the redaction and sanitization tools and inspect the result separately.
+
 ## Where did my file go?
 
 Exactly where you chose in the save panel — there's no hidden folder or upload step. If you're not sure where you saved it, check the location shown in the save dialog before you clicked Save, or search Spotlight for the filename.
