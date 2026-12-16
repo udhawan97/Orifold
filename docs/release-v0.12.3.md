@@ -14,6 +14,9 @@ rearrange pages or export a file. Orifold remains a beta for macOS 14 and later.
 - Orifold now rejects SHA-1 for digital signatures. You can still open older
   PDFs. “SHA-1 unsupported” means Orifold cannot verify the signature or
   confirm the signer. It does not establish that someone changed the file.
+- Saving an edited or cleared, prefilled text field now checks that the new
+  answer survived in the PDF. Locking form answers paints the field once,
+  so the previous answer no longer shows through.
 - Editing a note, deleting it or undoing a change stays with the owning workspace.
   Undo and Redo follow annotation changes without requiring a window switch.
   Tabbing to a form field clears the previous selection so Delete cannot

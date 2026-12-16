@@ -87,7 +87,7 @@ enum PDFFormSupport {
         for displayPageIndex in 0..<document.pageCount {
             guard let page = document.page(at: displayPageIndex),
                   !(page is BoundaryPage) else { continue }
-            overrides += page.annotations.filter(\.isPDFWidget).map { annotation in
+            overrides += BakeStamp.userAnnotations(on: page).filter(\.isPDFWidget).map { annotation in
                 PDFFormValueOverride(
                     pageIndex: exportPageIndex,
                     fieldName: annotation.fieldName,
@@ -100,6 +100,45 @@ enum PDFFormSupport {
             exportPageIndex += 1
         }
         return overrides
+    }
+
+    static func textAnswers(in document: PDFDocument) -> [PDFFormValueOverride] {
+        valueOverrides(in: document).filter { $0.fieldType == PDFAnnotationWidgetSubtype.text.rawValue }
+    }
+
+    /// Once a member page is shared with the canvas, PDFKit can serialize the
+    /// original AcroForm value even though the live widget reports the edit.
+    /// Repair only mismatches, on a private document that owns its pages.
+    static func serializedMemberData(from member: PDFDocument) -> Data? {
+        let answers = textAnswers(in: member)
+        guard let data = PDFSerializer.data(from: member) else { return nil }
+        guard !answers.isEmpty else { return data }
+        guard let copy = PDFDocument(data: data), copy.pageCount == member.pageCount,
+              let changed = try? applyTextAnswers(answers, to: copy) else { return nil }
+        guard changed else { return data }
+        guard let repaired = PDFSerializer.data(from: copy),
+              let reopened = PDFDocument(data: repaired), reopened.pageCount == member.pageCount,
+              (try? applyTextAnswers(answers, to: reopened)) == false else { return nil }
+        return repaired
+    }
+
+    /// For detached copies only. Never transfer an answer by field name alone.
+    @discardableResult
+    static func applyTextAnswers(_ answers: [PDFFormValueOverride], to copy: PDFDocument) throws -> Bool {
+        var changed = false
+        for (pageIndex, fields) in Dictionary(grouping: answers, by: \.pageIndex) {
+            guard let page = copy.page(at: pageIndex) else { throw FormError.pageOrderMismatch }
+            let widgets = BakeStamp.userAnnotations(on: page).filter { $0.isPDFWidget && $0.widgetFieldType == .text }
+            guard widgets.count == fields.count else { throw FormError.invalidPDF }
+            for (field, widget) in zip(fields, widgets) {
+                guard overrideMatches(field, annotation: widget) else { throw FormError.invalidPDF }
+                if (widget.widgetStringValue ?? "") != (field.stringValue ?? "") {
+                    apply(field, to: widget)
+                    changed = true
+                }
+            }
+        }
+        return changed
     }
 
     static func flattenedData(from pdfData: Data,
@@ -125,12 +164,7 @@ enum PDFFormSupport {
             }
             let mediaBox = page.bounds(for: .mediaBox)
             context.beginPDFPage(pageInfo(mediaBox: mediaBox))
-            context.saveGState()
-            page.draw(with: .mediaBox, to: context)
-            context.restoreGState()
-
-            var drawnRadioGroups = Set<String>()
-            let widgets = page.annotations.filter(\.isPDFWidget)
+            let widgets = BakeStamp.userAnnotations(on: page).filter(\.isPDFWidget)
             var unmatchedOverrideIndices = IndexSet(
                 valueOverrides.indices.filter { valueOverrides[$0].pageIndex == pageIndex }
             )
@@ -142,6 +176,15 @@ enum PDFFormSupport {
                     apply(valueOverrides[matchingOverrideIndex], to: annotation)
                     unmatchedOverrideIndices.remove(matchingOverrideIndex)
                 }
+            }
+            // PDFKit paints text widgets along with the page. Resolve the answer
+            // first and paint it just once, including when a prefill was cleared.
+            context.saveGState()
+            page.draw(with: .mediaBox, to: context)
+            context.restoreGState()
+
+            var drawnRadioGroups = Set<String>()
+            for annotation in widgets where annotation.widgetFieldType != .text {
                 guard shouldDraw(annotation, drawnRadioGroups: &drawnRadioGroups) else { continue }
                 drawFlattenedValue(for: annotation, in: context)
             }
@@ -165,6 +208,9 @@ enum PDFFormSupport {
         if annotation.widgetFieldType == .button {
             annotation.buttonWidgetState = override.buttonIsOn ? .onState : .offState
         } else {
+            if annotation.widgetFieldType == .text, annotation.widgetStringValue != override.stringValue {
+                annotation.removeValue(forAnnotationKey: .appearanceDictionary)
+            }
             annotation.widgetStringValue = override.stringValue
         }
     }

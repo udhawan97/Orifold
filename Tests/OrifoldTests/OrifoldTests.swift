@@ -570,7 +570,8 @@ final class PDFTextEditingRedesignTests: XCTestCase {
             "editing row-1 must visibly preserve the untouched row-0 paragraph"
         )
 
-        let editedText = editedPage.string ?? ""
+        let live = try XCTUnwrap(viewModel.loadedPDFs.first?.1)
+        let editedText = PDFTextAnalysisEngine.readingOrderText(data: try XCTUnwrap(PDFSerializer.data(from: live)), pageIndex: 0)
         XCTAssertTrue(editedText.contains("row-1"), "the edited paragraph should remain on the page")
         XCTAssertTrue(editedText.contains("edited"), "the committed replacement should be rendered into the page")
     }
@@ -734,7 +735,8 @@ final class PDFTextEditingRedesignTests: XCTestCase {
         }
 
         let editedPage = try XCTUnwrap(viewModel.loadedPDFs.first?.1.page(at: 0))
-        let editedText = editedPage.string ?? ""
+        let live = try XCTUnwrap(viewModel.loadedPDFs.first?.1)
+        let editedText = PDFTextAnalysisEngine.readingOrderText(data: try XCTUnwrap(PDFSerializer.data(from: live)), pageIndex: 0)
         let oriFoldCount = editedText.components(separatedBy: "oriFold").count - 1
         XCTAssertEqual(oriFoldCount, 2, "exactly the two edited rows should now read oriFold")
 
@@ -1043,7 +1045,9 @@ final class PDFTextEditingRedesignTests: XCTestCase {
             100,
             "editing searchable text must not replace an image-backed PDF page with a blank white page"
         )
-        XCTAssertTrue(editedPage.string?.contains("Edited searchable text") ?? false)
+        let live = try XCTUnwrap(viewModel.loadedPDFs.first?.1)
+        let editedData = try XCTUnwrap(PDFSerializer.data(from: live))
+        XCTAssertTrue(PDFTextAnalysisEngine.readingOrderText(data: editedData, pageIndex: 0).contains("Edited searchable text"))
 
         let exportedData = try viewModel.document.exportedPDFDataThrowing(from: try viewModel.document.snapshot(contentType: .pdf))
         let exportedPage = try XCTUnwrap(PDFDocument(data: exportedData)?.page(at: 0))
@@ -1053,7 +1057,7 @@ final class PDFTextEditingRedesignTests: XCTestCase {
             100,
             "exporting an edited image-backed PDF must not flatten the page to white"
         )
-        XCTAssertTrue(exportedPage.string?.contains("Edited searchable text") ?? false)
+        XCTAssertTrue(PDFTextAnalysisEngine.readingOrderText(data: exportedData, pageIndex: 0).contains("Edited searchable text"))
     }
 
     /// Regression coverage for removing the vestigial full-page raster-then-vector

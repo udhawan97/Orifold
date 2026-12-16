@@ -791,7 +791,7 @@ final class ObjectEditWorkspaceTests: XCTestCase {
         XCTAssertEqual(replayedWidget.fieldName, "Replay field")
         XCTAssertTrue(near(try XCTUnwrap(imageBounds(in: replayedData)), imagePDF.offsetBy(dx: 35, dy: -12), tol: 4),
                       "committing text lost the earlier object transform")
-        XCTAssertTrue(PDFDocument(data: replayedData)?.page(at: 0)?.string?.contains("Replayed mixed editing text") == true,
+        XCTAssertTrue(PDFTextAnalysisEngine.readingOrderText(data: replayedData, pageIndex: 0).contains("Replayed mixed editing text"),
                       "committing text did not materialize the replacement")
         XCTAssertEqual(vm.reconcileCommittedEditsWithLoadedPages(), 0,
                        "a fresh combined replay should carry a current two-lane stamp")
@@ -805,7 +805,7 @@ final class ObjectEditWorkspaceTests: XCTestCase {
         let healedData = try XCTUnwrap(vm.document.memberPDFData[member])
         XCTAssertTrue(near(try XCTUnwrap(imageBounds(in: healedData)), imagePDF.offsetBy(dx: 35, dy: -12), tol: 4),
                       "self-healing lost the object lane")
-        XCTAssertTrue(PDFDocument(data: healedData)?.page(at: 0)?.string?.contains("Replayed mixed editing text") == true,
+        XCTAssertTrue(PDFTextAnalysisEngine.readingOrderText(data: healedData, pageIndex: 0).contains("Replayed mixed editing text"),
                       "self-healing lost the text lane")
     }
 

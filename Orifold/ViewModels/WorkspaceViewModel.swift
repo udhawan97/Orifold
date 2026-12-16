@@ -1924,6 +1924,19 @@ final class WorkspaceViewModel {
     private struct MemberTimelineSnapshot {
         var canonicalPDFData: [UUID: Data]
         var livePDFData: [UUID: Data]
+        // A shared page can have a newer answer than its serialized AcroForm.
+        var textAnswers: [UUID: [PDFFormValueOverride]]
+
+        func restoredPDFs(for members: [MemberDocument], fallback: [UUID: Data] = [:]) throws -> [(MemberDocument, PDFDocument)] {
+            try members.map { member in
+                guard let data = livePDFData[member.id] ?? fallback[member.id],
+                      let pdf = PDFDocument(data: data) else { throw PDFFormSupport.FormError.invalidPDF }
+                if let answers = textAnswers[member.id] {
+                    try PDFFormSupport.applyTextAnswers(answers, to: pdf)
+                }
+                return (member, pdf)
+            }
+        }
     }
 
     private func captureMemberTimelineSnapshot() -> MemberTimelineSnapshot {
@@ -1931,7 +1944,11 @@ final class WorkspaceViewModel {
         let canonicalPDFData = document.memberPDFData
         return MemberTimelineSnapshot(
             canonicalPDFData: canonicalPDFData,
-            livePDFData: currentPDFData()
+            livePDFData: currentPDFData(),
+            textAnswers: loadedPDFs.reduce(into: [:]) { values, loaded in
+                let answers = PDFFormSupport.textAnswers(in: loaded.1)
+                if !answers.isEmpty { values[loaded.0.id] = answers }
+            }
         )
     }
 
@@ -1964,6 +1981,10 @@ final class WorkspaceViewModel {
     }
 
     private func restore(_ snapshot: OrderSnapshot, registersInverse: Bool = true) {
+        guard let restored = try? snapshot.memberTimeline.restoredPDFs(for: snapshot.documents) else {
+            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
+            return
+        }
         // Register the inverse so the restore itself is redoable — undo closures that
         // register nothing leave NSUndoManager's redo stack empty, which silently made
         // every order-snapshot operation (page delete/move/duplicate, document reorder,
@@ -1992,11 +2013,7 @@ final class WorkspaceViewModel {
         document.workspace.objectEditStates = snapshot.objectEditStates
         objectBaseData = snapshot.objectBaseData
         lastOCRQualityReport = snapshot.ocrQualityReport
-        loadedPDFs = snapshot.documents.compactMap { member in
-            guard let data = snapshot.memberTimeline.livePDFData[member.id],
-                  let pdf = PDFDocument(data: data) else { return nil }
-            return (member, pdf)
-        }
+        loadedPDFs = restored
         textAnalysisCache.removeAll()
         objectAnalysisCache.removeAll()
         if !registersInverse {
@@ -2102,7 +2119,7 @@ final class WorkspaceViewModel {
         reconcileLiveFormValuesWithLoadedPages()
         var result: [UUID: Data] = [:]
         for (member, pdf) in loadedPDFs {
-            guard let data = PDFSerializer.data(from: pdf),
+            guard let data = PDFFormSupport.serializedMemberData(from: pdf),
                   PDFDocument(data: data)?.pageCount == pdf.pageCount else {
                 throw PDFKitEngine.ExportAssemblyError.unreadableMember(member.displayName)
             }
@@ -2225,6 +2242,12 @@ final class WorkspaceViewModel {
     }
 
     private func restoreInlineTextEditSnapshot(_ snapshot: InlineTextEditSnapshot, actionName: String) {
+        guard let restored = try? snapshot.memberTimeline.restoredPDFs(
+            for: document.workspace.documents, fallback: document.memberPDFData
+        ) else {
+            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
+            return
+        }
         let inverse = captureInlineTextEditSnapshot()
         document.workspace.pageEditStates = snapshot.editStates
         document.workspace.objectEditStates = snapshot.objectEditStates
@@ -2243,12 +2266,7 @@ final class WorkspaceViewModel {
             }
         }
         document.memberPDFData = mergedCanonicalPDFData
-        loadedPDFs = document.workspace.documents.compactMap { member in
-            guard let data = snapshot.memberTimeline.livePDFData[member.id]
-                    ?? mergedCanonicalPDFData[member.id],
-                  let pdf = PDFDocument(data: data) else { return nil }
-            return (member, pdf)
-        }
+        loadedPDFs = restored
         applyPageRotations(snapshot.pageRotations)
         textAnalysisCache.removeAll()
         rebuild()
@@ -3202,6 +3220,10 @@ final class WorkspaceViewModel {
     func resetFormFields() {
         guard canPerformMutatingAction(), formSummary.containsForm else { return }
         let snapshot = captureOrderSnapshot()
+        guard (try? snapshot.memberTimeline.restoredPDFs(for: snapshot.documents)) != nil else {
+            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
+            return
+        }
         var changed = false
         for (_, pdf) in loadedPDFs {
             for pageIndex in 0..<pdf.pageCount {
@@ -3312,7 +3334,7 @@ final class WorkspaceViewModel {
                 pageIndices: pageIndices,
                 pageRefIDs: Set(refs.map(\.id)),
                 previousLive: previousLive,
-                previousLoadedPDFData: PDFSerializer.data(from: loadedPDF),
+                previousLoadedPDFData: PDFFormSupport.serializedMemberData(from: loadedPDF),
                 currentLive: currentLive,
                 original: originalMemberPDFData[member.id],
                 objectBase: objectBaseData[member.id]
@@ -3585,7 +3607,7 @@ final class WorkspaceViewModel {
     }
 
     private static func preservingLiveInteractiveState(in data: Data, from pdf: PDFDocument) -> Data? {
-        guard let serialized = PDFSerializer.data(from: pdf),
+        guard let serialized = PDFFormSupport.serializedMemberData(from: pdf),
               PDFDocument(data: serialized)?.pageCount == pdf.pageCount,
               let interactive = QPDFService.replacingInteractiveState(in: data, from: serialized) else { return nil }
         let rotations = Dictionary(uniqueKeysWithValues: (0..<pdf.pageCount).compactMap { index in
@@ -5000,6 +5022,9 @@ final class WorkspaceViewModel {
         guard !affectedMembers.isEmpty else { return false }
 
         let snapshot = captureInlineTextEditSnapshot()
+        // Replay replaces array entries with new documents. Keep the original
+        // instances for rollback, including any unsaved text in shared widgets.
+        let previousLoadedPDFs = loadedPDFs
 
         // Freeze the canonical pre-edit base on the first object edit. Persisted object ops are
         // retained and replayed from this base; dropping them here used to make reopen + re-edit
@@ -5019,11 +5044,7 @@ final class WorkspaceViewModel {
             objectBaseData = snapshot.objectBaseData
             objectSelection = snapshot.objectSelection
             document.memberPDFData = snapshot.memberTimeline.canonicalPDFData
-            loadedPDFs = document.workspace.documents.compactMap { m in
-                snapshot.memberTimeline.livePDFData[m.id]
-                    .flatMap { PDFDocument(data: $0) }
-                    .map { (m, $0) }
-            }
+            loadedPDFs = previousLoadedPDFs
             objectAnalysisCache.removeAll(); textAnalysisCache.removeAll()
             rebuild()
             showEditWarning(.objectCommitFailed)
@@ -5084,9 +5105,8 @@ final class WorkspaceViewModel {
                 objectOperations: objectsByPage[refID] ?? []
             )
         }
-        let currentData = loadedPDFs.first(where: { $0.0.id == memberID })
-            .flatMap { PDFSerializer.data(from: $0.1) }
-            ?? document.memberPDFData[memberID]
+        guard let loadedIndex = loadedPDFs.firstIndex(where: { $0.0.id == memberID }),
+              let currentData = PDFFormSupport.serializedMemberData(from: loadedPDFs[loadedIndex].1) else { return false }
         guard let result = WorkspaceEditReplayEngine.replay(
             baseData: baseData,
             currentData: currentData,
@@ -5099,8 +5119,7 @@ final class WorkspaceViewModel {
             )
             return false
         }
-        guard let freshPDF = PDFDocument(data: result.data),
-              let loadedIndex = loadedPDFs.firstIndex(where: { $0.0.id == memberID }) else { return false }
+        guard let freshPDF = PDFDocument(data: result.data) else { return false }
 
         document.memberPDFData[memberID] = result.data
         loadedPDFs[loadedIndex] = (loadedPDFs[loadedIndex].0, freshPDF)
@@ -5520,7 +5539,7 @@ final class WorkspaceViewModel {
             objectBase = prepared
         }
         // Only annotations/forms and rotations come from PDFKit; content and catalogs stay qpdf-backed.
-        guard let serializedLive = PDFSerializer.data(from: loadedPDF),
+        guard let serializedLive = PDFFormSupport.serializedMemberData(from: loadedPDF),
               let interactive = QPDFService.replacingInteractiveState(in: reorderedLive, from: serializedLive),
               let preparedLive = QPDFService.settingPageRotations(interactive, rotationsByPageIndex:
                 Dictionary(uniqueKeysWithValues: (0..<loadedPDF.pageCount).compactMap { index in
@@ -9766,7 +9785,7 @@ final class WorkspaceViewModel {
                   let localIndex = localIndex(ref: ref, memberIndex: lookup.documentIndex) else { return false }
             if liveDataByMemberID[ref.memberDocId] == nil {
                 guard let previousLive = document.memberPDFData[ref.memberDocId],
-                      let serializedLive = PDFSerializer.data(from: lookup.pdf),
+                      let serializedLive = PDFFormSupport.serializedMemberData(from: lookup.pdf),
                       let interactiveData = QPDFService.replacingInteractiveState(
                         in: previousLive,
                         from: serializedLive

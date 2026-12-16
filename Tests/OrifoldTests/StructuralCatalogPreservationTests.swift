@@ -564,6 +564,61 @@ final class StructuralCatalogPreservationTests: XCTestCase {
         }
     }
 
+    func testSavedAcroFormUsesTheEditedValueEvenWhenTheCanvasOwnsThePage() throws {
+        // A PDFKit-created widget alone does not reproduce this. The catalog must
+        // reference the field before the member page enters the combined document.
+        let source = try formFixture(pageCount: 1, fieldPage: 0)
+        let file = FileWrapper(regularFileWithContents: source)
+        file.preferredFilename = "Prefilled.pdf"
+        let doc = try WorkspaceDocument(testingFile: file, contentType: .pdf, filename: "Prefilled.pdf")
+        let vm = WorkspaceViewModel(document: doc, processingEngine: PDFiumProcessingEngine())
+        let page = try XCTUnwrap(vm.combinedPDF.page(at: 1))
+        let field = try XCTUnwrap(BakeStamp.userAnnotations(on: page).first { $0.isPDFWidget })
+        XCTAssertEqual(field.widgetStringValue, "Initial answer")
+        for answer in ["Revised", ""] {
+            field.widgetStringValue = answer
+            let snapshot = try doc.snapshot(contentType: .pdf)
+            let saved = try XCTUnwrap(doc.savedFileWrapper(from: snapshot).regularFileContents)
+            let editable = try vm.dataForPDFExport(options: WorkspaceExportOptions(lockFormAnswers: false))
+            for data in [saved, editable] {
+                let reopened = try XCTUnwrap(PDFDocument(data: data))
+                let savedPage = try XCTUnwrap(reopened.page(at: 0))
+                let widget = try XCTUnwrap(BakeStamp.userAnnotations(on: savedPage).first { $0.isPDFWidget })
+                XCTAssertEqual(widget.widgetStringValue ?? "", answer)
+            }
+            let locked = try vm.dataForPDFExport(options: WorkspaceExportOptions(lockFormAnswers: true))
+            guard case .available(let text) = PDFTextAnalysisEngine.readingOrderTextResult(data: locked, pageIndex: 0) else {
+                return XCTFail("Could not inspect the locked form")
+            }
+            XCTAssertFalse(text.contains("Initial answer"))
+            XCTAssertEqual(text.components(separatedBy: "Revised").count, answer.isEmpty ? 1 : 2)
+        }
+    }
+
+    func testUndoFormResetRecoversUnsavedAcroFormTextAndRefusesMismatchedFields() throws {
+        let file = FileWrapper(regularFileWithContents: try formFixture(pageCount: 1, fieldPage: 0))
+        file.preferredFilename = "Reset.pdf"
+        let doc = try WorkspaceDocument(testingFile: file, contentType: .pdf, filename: "Reset.pdf")
+        let vm = WorkspaceViewModel(document: doc, processingEngine: PDFiumProcessingEngine())
+        let undo = UndoManager()
+        vm.undoManager = undo
+        let page = try XCTUnwrap(vm.combinedPDF.page(at: 1))
+        let field = try XCTUnwrap(BakeStamp.userAnnotations(on: page).first { $0.isPDFWidget })
+        field.widgetStringValue = "Unsaved"
+        vm.resetFormFields()
+        XCTAssertEqual(PDFFormSupport.textAnswers(in: vm.combinedPDF).first?.stringValue ?? "", "")
+        undo.undo()
+        let restored = try XCTUnwrap(PDFFormSupport.textAnswers(in: vm.combinedPDF).first)
+        XCTAssertEqual(restored.stringValue, "Unsaved")
+        var mismatch = restored
+        mismatch.bounds.origin.x += 12
+        let detached = try XCTUnwrap(PDFDocument(data: try formFixture(pageCount: 1, fieldPage: 0)))
+        XCTAssertThrowsError(try PDFFormSupport.applyTextAnswers([mismatch], to: detached))
+        XCTAssertEqual(PDFFormSupport.textAnswers(in: detached).first?.stringValue, "Initial answer")
+        undo.redo()
+        XCTAssertEqual(try XCTUnwrap(PDFFormSupport.textAnswers(in: vm.combinedPDF).first).stringValue ?? "", "")
+    }
+
     func testAcroFormPresenceIsStructuralAndUnreadableInputFailsClosed() throws {
         XCTAssertEqual(QPDFService.hasAcroForm(try formFixture(pageCount: 2, fieldPage: nil)), true)
         XCTAssertEqual(QPDFService.hasAcroForm(try formFixture(pageCount: 2, fieldPage: 1)), true)
