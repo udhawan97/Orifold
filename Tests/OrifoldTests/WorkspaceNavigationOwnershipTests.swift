@@ -185,13 +185,33 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         let (second, secondNote, _) = try makeWorkspace()
         let page = try XCTUnwrap(note.page)
         let view = OrifoldPDFView()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 640),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        let previousResponder = NSTextView(frame: NSRect(x: 0, y: 0, width: 80, height: 25))
+        view.addSubview(previousResponder)
         view.document = first.combinedPDF
         let coordinator = PDFViewRepresentable.Coordinator(viewModel: first)
         coordinator.pdfView = view
         second.selectedAnnotation = secondNote
+        XCTAssertTrue(window.makeFirstResponder(previousResponder))
+        coordinator.jumpToAnnotation(Notification(
+            name: .orifoldJumpToAnnotation, object: second, userInfo: ["payload": secondNote]
+        ))
+        XCTAssertTrue(window.firstResponder === previousResponder)
+        let widget = PDFAnnotation(bounds: NSRect(x: 10, y: 70, width: 90, height: 20),
+                                   forType: .widget, withProperties: nil)
+        widget.widgetFieldType = .text
+        page.addAnnotation(widget)
+        coordinator.jumpToAnnotation(Notification(
+            name: .orifoldJumpToAnnotation, object: first, userInfo: ["payload": widget]
+        ))
+        XCTAssertTrue(first.selectedAnnotation === widget)
+        XCTAssertTrue(window.firstResponder === previousResponder, "Form controls retain keyboard focus")
         coordinator.jumpToAnnotation(Notification(
             name: .orifoldJumpToAnnotation, object: first, userInfo: ["payload": note]
         ))
+        XCTAssertTrue(window.firstResponder === view, "Delete must reach the owning PDF canvas")
         XCTAssertTrue(first.selectedAnnotation === note)
         XCTAssertTrue(second.selectedAnnotation === secondNote)
         undo.beginUndoGrouping()

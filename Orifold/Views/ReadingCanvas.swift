@@ -1045,9 +1045,8 @@ struct PDFViewRepresentable: NSViewRepresentable {
                 if let stamp = viewModel.stampDecoration(at: pagePoint, on: page, in: pdfView.document) {
                     viewModel.selectedAnnotation = nil
                     viewModel.selectedStampDecorationID = stamp.id
-                } else if let annotation = page.annotation(at: pagePoint) {
-                    viewModel.selectedAnnotation = annotation
-                    viewModel.selectedStampDecorationID = nil
+                } else if let annotation = page.annotation(at: pagePoint), !BakeStamp.isStamp(annotation) {
+                    selectAnnotation(annotation, in: pdfView)
                 } else {
                     viewModel.selectedAnnotation = nil
                     viewModel.selectedStampDecorationID = nil
@@ -1531,14 +1530,23 @@ struct PDFViewRepresentable: NSViewRepresentable {
             refreshSignatureOverlay()
         }
 
+        private func selectAnnotation(_ annotation: PDFAnnotation, in pdfView: OrifoldPDFView) {
+            viewModel.selectedAnnotation = annotation
+            viewModel.selectedStampDecorationID = nil
+            // Delete is handled by the canvas. Leave interactive PDF controls in charge
+            // of their own keyboard events, especially while editing a form value.
+            if !annotation.isPDFWidget, annotation.type != "Link" {
+                pdfView.window?.makeFirstResponder(pdfView)
+            }
+        }
+
         @objc func jumpToAnnotation(_ notification: Notification) {
             guard (notification.object as? WorkspaceViewModel) === viewModel,
                   let annotation = notification.userInfo?["payload"] as? PDFAnnotation,
                   viewModel.ownsAnnotation(annotation),
                   let page = annotation.page,
                   let pdfView else { return }
-            viewModel.selectedAnnotation = annotation
-            viewModel.selectedStampDecorationID = nil
+            selectAnnotation(annotation, in: pdfView)
             goToAnnotation(annotation, on: page, in: pdfView)
             refreshSignatureOverlay()
             refreshDecorationOverlays()
