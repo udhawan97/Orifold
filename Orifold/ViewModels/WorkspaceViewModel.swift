@@ -4823,6 +4823,13 @@ final class WorkspaceViewModel {
             didManuallyChangeStyle: didManuallyChangeStyle,
             didApplyMatchedGeometry: didApplyMatchedGeometry
         )
+        if sourceBlock.textSource == .pdfiumGlyphs, sourceBlock.editability == .direct,
+           sourceBlock.lines.count == 1, !sourceBlock.hasSyntheticGlyphs,
+           sourceBlock.pageRotation == 0, sourceBlock.rotation == 0,
+           let matrix = sourceBlock.transform, matrix.a > 0, matrix.d > 0,
+           matrix.b == 0, matrix.c == 0 {
+            operation.sourceGlyphOrigin = sourceBlock.firstGlyphOrigin
+        }
         // When updating an existing op (same sourceBlockID), preserve the original
         // sourceBounds so erase targeting and edit identity remain tied to the
         // original text even when the user re-edits a previously-placed replacement.
@@ -4830,6 +4837,7 @@ final class WorkspaceViewModel {
            let existingOp = document.workspace.pageEditStates[stateIndex].operations.first(where: { $0.sourceBlockID == sourceBlock.id }) {
             operation.sourceBounds = existingOp.sourceBounds
             operation.sourceLineBounds = existingOp.sourceLineBounds
+            operation.sourceGlyphOrigin = existingOp.sourceGlyphOrigin
             operation.sourceUnderlineBounds = existingOp.sourceUnderlineBounds
             operation.sourcePreserveRuleBounds = existingOp.sourcePreserveRuleBounds
             operation.didApplyMatchedGeometry = operation.didApplyMatchedGeometry || existingOp.didApplyMatchedGeometry
@@ -4848,8 +4856,8 @@ final class WorkspaceViewModel {
                 ? operation.didManuallyChangeStyle
                 : (operation.didManuallyChangeStyle || existingOp.didManuallyChangeStyle)
         }
-        // The live editor has already committed its page-space box. Keep that geometry
-        // intact, then let measuredBounds expand only as needed for longer text.
+        // Respect manual geometry. Automatic edits can align to the PDF pen position
+        // once Core Text has measured the final frame.
         operation.editedBounds = PDFEditedPageRenderer.measuredBounds(
             for: operation,
             pageBounds: basePage.bounds(for: .cropBox),

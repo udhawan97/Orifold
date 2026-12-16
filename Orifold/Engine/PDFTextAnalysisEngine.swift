@@ -72,6 +72,11 @@ private struct FSMatrix {
 @_silgen_name("FPDFText_GetMatrix")
 private func FPDFText_GetMatrix(_ textPage: OpaquePointer?, _ index: Int32, _ matrix: UnsafeMutablePointer<FSMatrix>?) -> Int32
 
+@_silgen_name("FPDFText_GetCharOrigin")
+private func FPDFText_GetCharOrigin(
+    _ textPage: OpaquePointer?, _ index: Int32, _ x: UnsafeMutablePointer<Double>, _ y: UnsafeMutablePointer<Double>
+) -> Int32
+
 @_silgen_name("FPDFText_GetStrokeColor")
 private func FPDFText_GetStrokeColor(
     _ textPage: OpaquePointer?,
@@ -151,6 +156,7 @@ final class PDFTextAnalysisEngine {
         /// match, resolved via `renderModeRegions`. nil when no page-object region could be
         /// matched (e.g. a degenerate/zero-size glyph with no usable bounds).
         var renderMode: Int32?
+        var glyphOrigin: CGPoint?
     }
 
     /// The render mode of whichever region's bounds most tightly contain `bounds`'s center —
@@ -297,6 +303,13 @@ final class PDFTextAnalysisEngine {
                     : nil
                 let reportedFontSize = Self.effectiveReportedFontSize(rawSize: size, transform: transform)
                 let isGenerated = FPDFText_IsGenerated(textPage, Int32(index)) == 1
+                // A text matrix can be shared by an entire object, including multiple
+                // words. Use the character origin so split columns and indents survive.
+                var penX = 0.0
+                var penY = 0.0
+                let hasOrigin = !isGenerated && bounds != nil &&
+                    FPDFText_GetCharOrigin(textPage, Int32(index), &penX, &penY) != 0 &&
+                    penX.isFinite && penY.isFinite
                 let glyphRenderMode = bounds.flatMap { renderMode(for: $0, in: regions) }
                 let stroke = strokeColor(textPage: textPage, index: index)
                 // Stroke-only render modes (Tr 1/5) ink with the STROKE color; the fill
@@ -318,7 +331,8 @@ final class PDFTextAnalysisEngine {
                     transform: transform,
                     strokeColor: stroke,
                     isGenerated: isGenerated,
-                    renderMode: glyphRenderMode
+                    renderMode: glyphRenderMode,
+                    glyphOrigin: hasOrigin ? CGPoint(x: penX, y: penY) : nil
                 ))
             }
 
@@ -851,7 +865,8 @@ final class PDFTextAnalysisEngine {
             transform: transform,
             hasSyntheticGlyphs: hasSyntheticGlyphs,
             underlineBounds: underlineBounds,
-            protectedRuleBounds: protectedRuleBounds
+            protectedRuleBounds: protectedRuleBounds,
+            firstGlyphOrigin: inkSamples.first?.glyphOrigin
         )
     }
 
