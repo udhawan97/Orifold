@@ -47,7 +47,8 @@ let package = Package(
         .testTarget(
             name: "OrifoldTests",
             dependencies: ["Orifold"],
-            path: "Tests/OrifoldTests"
+            path: "Tests/OrifoldTests",
+            resources: [.copy("Support/legacy-sha1.pdf")]
         )
     ]
 )

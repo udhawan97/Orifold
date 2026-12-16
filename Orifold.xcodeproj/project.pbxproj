@@ -235,7 +235,6 @@
 		A77F183EBAB8FB1CF707D5C6 /* THIRD-PARTY-NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = C3F6DDC78A580569D6958669 /* THIRD-PARTY-NOTICES.md */; };
 		A7948BB561D4CE295842D9B4 /* DiscardChangesAndCloseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3044D2C28C1926A4D26F1CC5 /* DiscardChangesAndCloseTests.swift */; };
 		A7A1D637821BD1C67105BA28 /* TranslationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18963CEBDE5142128621472A /* TranslationService.swift */; };
-		A7EA82ADE9A6C2B465A11D09 /* legacy-sha1.pdf in Resources */ = {isa = PBXBuildFile; fileRef = 019868D47B7BE57409B0C51C /* legacy-sha1.pdf */; };
 		A8153A7B079CD7DC28AFCC38 /* BlankPageDetectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFFB09539BBA6EE880D4EBC7 /* BlankPageDetectorTests.swift */; };
 		A861BC9C1E141EB159FDFD78 /* PageGraphicsIndexTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6C69A4C2F25A2075591CC7C /* PageGraphicsIndexTests.swift */; };
 		A8DB57382EE083F1E7E9F8C1 /* QPDFSignatureExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50300D163F294534809DDDBD /* QPDFSignatureExtractor.swift */; };
@@ -307,6 +306,7 @@
 		D31C514B4E390D8B9B7943E6 /* ObjectDetectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A8D37CEEEC28C0A2203BA6C /* ObjectDetectionTests.swift */; };
 		D34AA3CEC87DF5305159E8AD /* SplitExportSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 120BC134148ED42F578C59D4 /* SplitExportSheet.swift */; };
 		D446132DEDA34E65553ECB6B /* Phase0PDFiumRoundTripSpikeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF2092EC50C9143BD2064C1D /* Phase0PDFiumRoundTripSpikeTests.swift */; };
+		D5E067BDB9646923C51089DD /* legacy-sha1.pdf in Resources */ = {isa = PBXBuildFile; fileRef = 08F95EE211F7D5E2D0A839B4 /* legacy-sha1.pdf */; };
 		D6153F7DB3E3D789709EC5EE /* PDFComparisonService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03FC505B9C0B6768C8EC5E81 /* PDFComparisonService.swift */; };
 		D62E26008825260BFC09E65E /* GamiPlacementResolverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FBFB64EEA799AA0871E98D5 /* GamiPlacementResolverTests.swift */; };
 		D778AD4350F9CA0B984065C0 /* X509 in Frameworks */ = {isa = PBXBuildFile; productRef = 8B8980E6D4BEF170355C3518 /* X509 */; };
@@ -394,7 +394,6 @@
 
 /* Begin PBXFileReference section */
 		017EC7D44DA4077E0E14AAF7 /* UpdateArtifactCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateArtifactCleaner.swift; sourceTree = "<group>"; };
-		019868D47B7BE57409B0C51C /* legacy-sha1.pdf */ = {isa = PBXFileReference; lastKnownFileType = image.pdf; path = "legacy-sha1.pdf"; sourceTree = "<group>"; };
 		028C0B2009643AE40F91C654 /* DocumentComfortSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentComfortSettings.swift; sourceTree = "<group>"; };
 		029BAFF1DDD1E6AB2F7DF77F /* FolderImportScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderImportScannerTests.swift; sourceTree = "<group>"; };
 		03FC505B9C0B6768C8EC5E81 /* PDFComparisonService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFComparisonService.swift; sourceTree = "<group>"; };
@@ -404,6 +403,7 @@
 		08490E35660F4C1C5936E8F0 /* L10n.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = L10n.swift; sourceTree = "<group>"; };
 		086FFF180315597154356060 /* UpdateInstallMarkerStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallMarkerStoreTests.swift; sourceTree = "<group>"; };
 		08BF45A865A6F0E16E8763B9 /* ScanCleanupAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanCleanupAccessibilityTests.swift; sourceTree = "<group>"; };
+		08F95EE211F7D5E2D0A839B4 /* legacy-sha1.pdf */ = {isa = PBXFileReference; lastKnownFileType = image.pdf; path = "legacy-sha1.pdf"; sourceTree = "<group>"; };
 		0981AA6B4D48D8436EFE43D1 /* HTMLImportSecurityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTMLImportSecurityTests.swift; sourceTree = "<group>"; };
 		09CB3F84119FE2525C199F12 /* ShortcutRegistryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRegistryTests.swift; sourceTree = "<group>"; };
 		0AA5EA2E13AFAC6570B1A19F /* PageGraphicsIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageGraphicsIndex.swift; sourceTree = "<group>"; };
@@ -864,6 +864,7 @@
 				A59BEA1D30E0D9B8ABCEF0DC /* DisposableSigningKeychain.swift */,
 				F44698F552362CE4249704CB /* EditingFixturePDFBuilder.swift */,
 				232886A74E0C1B633FB21860 /* InlineEditStressFixture.swift */,
+				08F95EE211F7D5E2D0A839B4 /* legacy-sha1.pdf */,
 				2A2FB6E2E42D2E2AE57DD10B /* OutlineFixturePDFBuilder.swift */,
 				FC38DAB86BF548F9F43DAAC4 /* OutlineFixtures.swift */,
 			);
@@ -940,7 +941,6 @@
 			isa = PBXGroup;
 			children = (
 				235C4C071611470BB15A0074 /* active-content.pdf */,
-				019868D47B7BE57409B0C51C /* legacy-sha1.pdf */,
 				677F9041DB3E94D5AB791CE2 /* make-tagged-fixtures.py */,
 				D1F4F4F9E5C0DCA6F91727F9 /* no-page-labels.pdf */,
 				5253D57DEAEFDF8E94956F26 /* output-intent.pdf */,
@@ -1563,7 +1563,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BF208442470D3C64A36BC889 /* active-content.pdf in Resources */,
-				A7EA82ADE9A6C2B465A11D09 /* legacy-sha1.pdf in Resources */,
+				D5E067BDB9646923C51089DD /* legacy-sha1.pdf in Resources */,
 				DA9F1E452A14E9C3AE83944E /* make-tagged-fixtures.py in Resources */,
 				8F57AFFAE1A0667A19CF93F1 /* no-page-labels.pdf in Resources */,
 				B3827BAA33B7CC632168FF49 /* output-intent.pdf in Resources */,

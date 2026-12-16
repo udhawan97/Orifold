@@ -65,10 +65,9 @@ final class InlineBaselineTests: XCTestCase {
         XCTAssertEqual(wrapped.editedBounds.minX, first.editedBounds.minX, accuracy: 0.01)
         XCTAssertEqual(wrapped.editedBounds.maxY, first.editedBounds.maxY, accuracy: 0.01)
         XCTAssertEqual(wrapped.sourceLineBounds, first.sourceLineBounds)
-        let data = try XCTUnwrap(model.loadedPDFs.first?.1.dataRepresentation())
-        let pdf = try XCTUnwrap(PDFDocument(data: data))
-        let page = try XCTUnwrap(pdf.page(at: 0))
-        let words = try XCTUnwrap(page.string).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let live = try XCTUnwrap(model.loadedPDFs.first?.1)
+        let data = try XCTUnwrap(PDFSerializer.data(from: live))
+        let words = PDFTextAnalysisEngine.readingOrderText(data: data, pageIndex: 0)
         XCTAssertTrue(words.contains("The trail continues along the river."), words)
         XCTAssertTrue(words.contains("Fictional review"), words)
     }
@@ -77,8 +76,8 @@ final class InlineBaselineTests: XCTestCase {
         let model = try workspace()
         let page = try XCTUnwrap(model.loadedPDFs.first?.1.page(at: 0))
         let original = try edit(model, to: "Cedar river runs west.")
-        func measure(_ operation: PDFTextEditOperation) -> CGRect {
-            PDFEditedPageRenderer.measuredBounds(for: operation, pageBounds: page.bounds(for: .cropBox), sourcePage: page)
+        func measure(_ edit: PDFTextEditOperation) -> CGRect {
+            PDFEditedPageRenderer.measuredBounds(for: edit, pageBounds: page.bounds(for: .cropBox), sourcePage: page)
         }
         var shifted = original
         shifted.editedBounds = shifted.editedBounds.offsetBy(dx: 4, dy: -5)
@@ -118,9 +117,11 @@ final class InlineBaselineTests: XCTestCase {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
             defer { try? FileManager.default.removeItem(at: url) }
             XCTAssertTrue(model.saveFlattenedPDF(to: url))
-            let pdf = try XCTUnwrap(PDFDocument(data: Data(contentsOf: url)))
+            let data = try Data(contentsOf: url)
+            let pdf = try XCTUnwrap(PDFDocument(data: data))
             let page = try XCTUnwrap(pdf.page(at: 0))
-            XCTAssertTrue(page.string?.contains(replacement) == true)
+            let words = PDFTextAnalysisEngine.readingOrderText(data: data, pageIndex: 0)
+            XCTAssertTrue(words.contains(replacement), words)
             for (baseline, reference) in zip(baselines, before) {
                 let after = try ink(page, at: baseline)
                 XCTAssertEqual(after.minX, reference.minX, accuracy: 1)

@@ -226,7 +226,7 @@ final class SignatureValidationTests: XCTestCase {
         // Detached RSA/SHA-1 with a disposable self-signed certificate. The original
         // signature verifies independently. No private key or Keychain is needed.
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/legacy-sha1.pdf")
+            .appendingPathComponent("Support/legacy-sha1.pdf")
         let signed = try Data(contentsOf: url)
         let dictionary = try XCTUnwrap(QPDFService.signatureDictionaries(in: signed).first)
         let range = try XCTUnwrap(dictionary.byteRange)

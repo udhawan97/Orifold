@@ -17,7 +17,8 @@ def main():
     # Skip DMG mounting/copying; retain the actual resource, signature and launch gates.
     body = textwrap.dedent(step[step.index("          # Structural gate:"):])
     failures = []
-    for scenario in ["0", "1", "137", "live", "missing-bundle", "missing-localization", "bad-signature"]:
+    early_exits = {"0", "1", "126", "127", "128", "137"}
+    for scenario in [*sorted(early_exits), "live", "missing-bundle", "missing-localization", "bad-signature"]:
         case = Path(tempfile.mkdtemp(prefix=scenario + "-", dir=root))
         app = case / "synthetic.app"
         executable = app / "Contents/MacOS/Orifold"
@@ -50,12 +51,13 @@ sleep() {
                                 cwd=case, env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
                                 capture_output=True, text=True, timeout=5)
         output = result.stdout + result.stderr
-        early = scenario in {"0", "1", "137"}
-        expected_status = 1 if scenario in {"137", "missing-bundle", "missing-localization", "bad-signature"} else 0
+        early = scenario in early_exits
+        expected_status = 0 if scenario in {"0", "live"} else 1
         diagnostics = ("----- launch output -----" in output and "synthetic-child-output" in output)
         checks = {"final status": result.returncode == expected_status,
                   "child diagnostics": diagnostics == early}
         if early:
+            checks["severity"] = ("::warning::" if scenario == "0" else "::error::") in output
             checks["classification"] = (f"signal exit code {scenario}" in output if scenario == "137"
                                          else f"App exited early (code {scenario})" in output)
         elif scenario == "live":
@@ -72,7 +74,7 @@ sleep() {
         if failed:
             failures.append((scenario, failed, output))
     assert not failures, failures
-    print("Passed 7 extracted release-smoke cases (synthetic children; no packaged-app acceptance claim).")
+    print("Passed 10 extracted release-smoke cases with synthetic processes.")
 
 
 if __name__ == "__main__":
