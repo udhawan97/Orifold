@@ -49,16 +49,9 @@ final class FindReplaceBodyTextTests: XCTestCase {
         return WorkspaceViewModel(document: document, processingEngine: PDFiumProcessingEngine())
     }
 
-    /// Reading-order text of `pageIndex` in `data`, PDFium-backed (not PDFKit's
-    /// `.string`/`.attributedString`) — see [[ci-xcode164-pdfkit-string-extraction-quirk]].
-    /// The sort itself now lives in `PDFTextAnalysisEngine.readingOrderText(data:pageIndex:)`.
-    private static func pageText(fromData data: Data, pageIndex: Int) -> String {
-        PDFTextAnalysisEngine.readingOrderText(data: data, pageIndex: pageIndex)
-    }
-
     private func pageText(_ viewModel: WorkspaceViewModel, pageIndex: Int) -> String {
         guard let pdf = viewModel.loadedPDFs.first?.1, let data = pdf.dataRepresentation() else { return "" }
-        return Self.pageText(fromData: data, pageIndex: pageIndex)
+        return PDFTextTestSupport.readingOrderText(in: data, pageIndex: pageIndex)
     }
 
     // MARK: - Tests
@@ -207,7 +200,9 @@ final class FindReplaceBodyTextTests: XCTestCase {
         XCTAssertEqual(operationsAfterSingle.count, 1, "only the selected occurrence's page must be touched")
 
         let exportedAfterSingle = try viewModel.dataForPDFExport()
-        let pagesAfterSingle = (0..<3).map { Self.pageText(fromData: exportedAfterSingle, pageIndex: $0) }
+        let pagesAfterSingle = (0..<3).map {
+            PDFTextTestSupport.readingOrderText(in: exportedAfterSingle, pageIndex: $0)
+        }
         XCTAssertEqual(pagesAfterSingle.filter { $0.contains("gadget") }.count, 1,
                        "exactly one page must contain the single replacement in the exported file")
 
@@ -217,7 +212,7 @@ final class FindReplaceBodyTextTests: XCTestCase {
 
         let exportedAfterAll = try viewModel.dataForPDFExport()
         for index in 0..<3 {
-            let text = Self.pageText(fromData: exportedAfterAll, pageIndex: index)
+            let text = PDFTextTestSupport.readingOrderText(in: exportedAfterAll, pageIndex: index)
             XCTAssertTrue(text.contains("gadget"), "page \(index) must contain the replacement after Replace All")
         }
     }
