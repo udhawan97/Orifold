@@ -383,7 +383,7 @@ final class WorkspaceDocument: ReferenceFileDocument {
     /// text edit's saved bytes go through, and it's worth being able to assert on directly.
     func exportedPDFDataThrowing(from snapshot: WorkspacePackage,
                                  options: WorkspaceExportOptions = WorkspaceExportOptions(),
-                                 formValueOverrides: [PDFFormValueOverride] = [],
+                                 formValueOverrides: [PDFFormValueOverride]? = nil,
                                  savedSnapshotID: UUID = UUID(),
                                  appliesOutlineOverride: Bool = true) throws -> Data {
         let docs: [(MemberDocument, PDFDocument)] = try snapshot.workspace.documents.map { member in
@@ -392,6 +392,15 @@ final class WorkspaceDocument: ReferenceFileDocument {
                 throw PDFKitEngine.ExportAssemblyError.unreadableMember(member.displayName)
             }
             return (member, pdf)
+        }
+        PDFFormSupport.separateMemberFields(docs)
+        var expected: [PDFFormValueOverride] = []
+        if appliesOutlineOverride && !options.lockFormAnswers {
+            var offset = 0
+            for (_, pdf) in docs {
+                expected += PDFFormSupport.valueOverrides(in: pdf, startingAt: offset)
+                offset += pdf.pageCount
+            }
         }
         let flat = try PDFKitEngine().concatenateForExport(documents: docs)
         guard let pdfData = PDFSerializer.data(from: flat) else {
@@ -452,11 +461,11 @@ final class WorkspaceDocument: ReferenceFileDocument {
             // Explicit Export defers this write until after compression/imposition.
             // Ordinary Save writes here, after its final content/metadata PDFKit pass
             // and before savedFileWrapper re-injects document-level attachments.
-            guard appliesOutlineOverride,
-                  let nodes = PDFOutlineBuilder.workspaceOverrideNodes(in: snapshot.workspace) else {
-                return embeddedData
+            var result = embeddedData
+            if appliesOutlineOverride, let nodes = PDFOutlineBuilder.workspaceOverrideNodes(in: snapshot.workspace) {
+                result = PDFOutlineBuilder.applying(nodes, to: result)
             }
-            return PDFOutlineBuilder.applying(nodes, to: embeddedData)
+            return try PDFFormSupport.verifiedEditableData(result, expected: expected)
         }
 
         let visualPlacements = snapshot.workspace.signatures.filter { !$0.isCryptographic }
@@ -487,7 +496,7 @@ final class WorkspaceDocument: ReferenceFileDocument {
     private static func applyFormExportAdditions(to pdfData: Data,
                                                  workspace: Workspace,
                                                  options: WorkspaceExportOptions,
-                                                 valueOverrides: [PDFFormValueOverride]) throws -> Data {
+                                                 valueOverrides: [PDFFormValueOverride]?) throws -> Data {
         guard options.lockFormAnswers else { return pdfData }
         return try PDFFormSupport.flattenedData(
             from: pdfData,

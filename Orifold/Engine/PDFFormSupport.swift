@@ -25,24 +25,33 @@ struct PDFFormFieldNavigationTarget {
     var fieldType: String
 }
 
-struct PDFFormValueOverride: Equatable {
+struct PDFFormValueOverride: Equatable, Sendable {
     var pageIndex: Int
     var fieldName: String?
     var fieldType: String
     var bounds: CGRect
     var stringValue: String?
+    var buttonType: PDFWidgetControlType?
+    var onState: String?
     var buttonIsOn: Bool
+
+    var isSupportedAnswer: Bool {
+        fieldType == PDFAnnotationWidgetSubtype.text.rawValue || buttonType == .checkBoxControl
+    }
 }
 
 enum PDFFormSupport {
     enum FormError: LocalizedError, Equatable {
         case invalidPDF
         case pageOrderMismatch
+        case unmatchedAnswers
 
         var errorDescription: String? {
             switch self {
             case .invalidPDF:
                 return L10n.string("error.form.invalidPDF")
+            case .unmatchedAnswers:
+                return L10n.string("error.form.unmatchedAnswers")
             case .pageOrderMismatch:
                 return L10n.string("error.form.pageOrderMismatch")
             }
@@ -81,9 +90,9 @@ enum PDFFormSupport {
         }
     }
 
-    static func valueOverrides(in document: PDFDocument) -> [PDFFormValueOverride] {
+    static func valueOverrides(in document: PDFDocument, startingAt offset: Int = 0) -> [PDFFormValueOverride] {
         var overrides: [PDFFormValueOverride] = []
-        var exportPageIndex = 0
+        var exportPageIndex = offset
         for displayPageIndex in 0..<document.pageCount {
             guard let page = document.page(at: displayPageIndex),
                   !(page is BoundaryPage) else { continue }
@@ -94,6 +103,8 @@ enum PDFFormSupport {
                     fieldType: annotation.widgetFieldType.rawValue,
                     bounds: annotation.bounds,
                     stringValue: annotation.widgetStringValue,
+                    buttonType: annotation.widgetFieldType == .button ? annotation.widgetControlType : nil,
+                    onState: annotation.widgetFieldType == .button ? annotation.buttonWidgetStateString : nil,
                     buttonIsOn: annotation.buttonWidgetState == .onState
                 )
             }
@@ -102,48 +113,107 @@ enum PDFFormSupport {
         return overrides
     }
 
-    static func textAnswers(in document: PDFDocument) -> [PDFFormValueOverride] {
-        valueOverrides(in: document).filter { $0.fieldType == PDFAnnotationWidgetSubtype.text.rawValue }
+    static func supportedAnswers(in document: PDFDocument) -> [PDFFormValueOverride] {
+        valueOverrides(in: document).filter(\.isSupportedAnswer)
+    }
+
+    /// PDFKit links equal field names as soon as pages share a document. Preserve
+    /// intentional groups within a member and reserve names already used by the user.
+    static func separateMemberFields(_ documents: [(MemberDocument, PDFDocument)]) {
+        guard documents.count > 1 else { return }
+        let groups = documents.map { _, pdf in
+            (0..<pdf.pageCount).compactMap { pdf.page(at: $0) }
+                .flatMap { BakeStamp.userAnnotations(on: $0) }.filter(\.isPDFWidget)
+        }
+        var reserved = Set(groups.joined().compactMap(\.fieldName))
+        var seen = Set<String>()
+        for widgets in groups {
+            for (name, fields) in Dictionary(grouping: widgets, by: \.fieldName) {
+                guard let name, !name.isEmpty, !seen.insert(name).inserted,
+                      fields.allSatisfy(\.isSupportedFormAnswer) else { continue }
+                var suffix = 2
+                while !reserved.insert("\(name) (\(suffix))").inserted { suffix += 1 }
+                for widget in fields { widget.fieldName = "\(name) (\(suffix))" }
+            }
+        }
+    }
+
+    static func verifiedEditableData(_ data: Data, expected: [PDFFormValueOverride]) throws -> Data {
+        let answers = expected.filter(\.isSupportedAnswer)
+        guard !answers.isEmpty else { return data }
+        var result = data
+        // Never synthesize a hierarchy for repeated names, signatures or group controls.
+        if answers.count == expected.count,
+           Set(answers.compactMap(\.fieldName).filter { !$0.isEmpty }).count == answers.count {
+            guard let indexed = QPDFService.indexingFormWidgets(in: data, count: answers.count) else {
+                throw FormError.unmatchedAnswers
+            }
+            result = indexed
+        }
+        guard let reopened = PDFDocument(data: result), try !applyAnswers(answers, to: reopened) else {
+            throw FormError.unmatchedAnswers
+        }
+        return result
     }
 
     /// Once a member page is shared with the canvas, PDFKit can serialize the
     /// original AcroForm value even though the live widget reports the edit.
     /// Repair only mismatches, on a private document that owns its pages.
     static func serializedMemberData(from member: PDFDocument) -> Data? {
-        let answers = textAnswers(in: member)
+        let answers = supportedAnswers(in: member)
         guard let data = PDFSerializer.data(from: member) else { return nil }
         guard !answers.isEmpty else { return data }
         guard let copy = PDFDocument(data: data), copy.pageCount == member.pageCount,
-              let changed = try? applyTextAnswers(answers, to: copy) else { return nil }
+              let changed = try? applyAnswers(answers, to: copy) else { return nil }
         guard changed else { return data }
         guard let repaired = PDFSerializer.data(from: copy),
               let reopened = PDFDocument(data: repaired), reopened.pageCount == member.pageCount,
-              (try? applyTextAnswers(answers, to: reopened)) == false else { return nil }
+              (try? applyAnswers(answers, to: reopened)) == false else { return nil }
         return repaired
     }
 
-    /// For detached copies only. Never transfer an answer by field name alone.
     @discardableResult
-    static func applyTextAnswers(_ answers: [PDFFormValueOverride], to copy: PDFDocument) throws -> Bool {
-        var changed = false
-        for (pageIndex, fields) in Dictionary(grouping: answers, by: \.pageIndex) {
-            guard let page = copy.page(at: pageIndex) else { throw FormError.pageOrderMismatch }
-            let widgets = BakeStamp.userAnnotations(on: page).filter { $0.isPDFWidget && $0.widgetFieldType == .text }
-            guard widgets.count == fields.count else { throw FormError.invalidPDF }
-            for (field, widget) in zip(fields, widgets) {
-                guard overrideMatches(field, annotation: widget) else { throw FormError.invalidPDF }
-                if (widget.widgetStringValue ?? "") != (field.stringValue ?? "") {
-                    apply(field, to: widget)
-                    changed = true
-                }
+    static func applyAnswers(_ answers: [PDFFormValueOverride], to copy: PDFDocument,
+                             includingOtherWidgets: Bool = false) throws -> Bool {
+        let changes = try answerChanges(answers, in: copy, scope: includingOtherWidgets ? .all : .supported)
+        for (field, widget) in changes { apply(field, to: widget) }
+        return !changes.isEmpty
+    }
+
+    enum AnswerScope { case supported, all, reset }
+
+    /// Validate the entire change before writing. Only Reset addresses a subset of fields.
+    /// PDFKit can reorder annotations, so a positional fallback can disclose another answer.
+    static func answerChanges(_ answers: [PDFFormValueOverride], in copy: PDFDocument,
+                              scope: AnswerScope) throws -> [(PDFFormValueOverride, PDFAnnotation)] {
+        let byPage = Dictionary(grouping: answers, by: \.pageIndex)
+        guard byPage.keys.allSatisfy((0..<copy.pageCount).contains) else { throw FormError.unmatchedAnswers }
+        var changes: [(PDFFormValueOverride, PDFAnnotation)] = []
+        for index in 0..<copy.pageCount {
+            guard let page = copy.page(at: index) else { throw FormError.pageOrderMismatch }
+            let widgets = BakeStamp.userAnnotations(on: page).filter {
+                $0.isPDFWidget && (scope != .supported || $0.isSupportedFormAnswer)
+            }
+            let fields = byPage[index] ?? []
+            guard scope == .reset || widgets.count == fields.count else { throw FormError.unmatchedAnswers }
+            let byName = Dictionary(grouping: widgets, by: \.fieldName)
+            var matched = Set<ObjectIdentifier>()
+            for field in fields {
+                let candidates = byName[field.fieldName, default: []].filter { overrideMatches(field, annotation: $0) }
+                guard candidates.count == 1, let widget = candidates.first,
+                      matched.insert(ObjectIdentifier(widget)).inserted else { throw FormError.unmatchedAnswers }
+                let differs = field.buttonType != nil
+                    ? (widget.buttonWidgetState == .onState) != field.buttonIsOn
+                    : (widget.widgetStringValue ?? "") != (field.stringValue ?? "")
+                if differs { changes.append((field, widget)) }
             }
         }
-        return changed
+        return changes
     }
 
     static func flattenedData(from pdfData: Data,
                               pageOrder: [PageRef],
-                              valueOverrides: [PDFFormValueOverride] = []) throws -> Data {
+                              valueOverrides: [PDFFormValueOverride]? = nil) throws -> Data {
         guard let document = PDFDocument(data: pdfData), document.pageCount > 0 else {
             throw FormError.invalidPDF
         }
@@ -151,6 +221,9 @@ enum PDFFormSupport {
             throw FormError.pageOrderMismatch
         }
 
+        if let valueOverrides {
+            try applyAnswers(valueOverrides, to: document, includingOtherWidgets: true)
+        }
         let output = NSMutableData()
         guard let consumer = CGDataConsumer(data: output as CFMutableData),
               var defaultMediaBox = document.page(at: 0)?.bounds(for: .mediaBox),
@@ -165,23 +238,20 @@ enum PDFFormSupport {
             let mediaBox = page.bounds(for: .mediaBox)
             context.beginPDFPage(pageInfo(mediaBox: mediaBox))
             let widgets = BakeStamp.userAnnotations(on: page).filter(\.isPDFWidget)
-            var unmatchedOverrideIndices = IndexSet(
-                valueOverrides.indices.filter { valueOverrides[$0].pageIndex == pageIndex }
-            )
-            for (widgetIndex, annotation) in widgets.enumerated() {
-                let matchingOverrideIndex = unmatchedOverrideIndices.first { overrideIndex in
-                    overrideMatches(valueOverrides[overrideIndex], annotation: annotation)
-                } ?? (unmatchedOverrideIndices.contains(widgetIndex) ? widgetIndex : unmatchedOverrideIndices.first)
-                if let matchingOverrideIndex {
-                    apply(valueOverrides[matchingOverrideIndex], to: annotation)
-                    unmatchedOverrideIndices.remove(matchingOverrideIndex)
-                }
+            // The checkmark below replaces the original appearance, which may still show a prefill.
+            for widget in widgets where widget.widgetFieldType == .button
+                && widget.widgetControlType == .checkBoxControl {
+                page.removeAnnotation(widget)
             }
             // PDFKit paints text widgets along with the page. Resolve the answer
             // first and paint it just once, including when a prefill was cleared.
+            // Draw in the widgets' unrotated coordinates. Restore rotation on the output page.
+            let rotation = page.rotation
+            if rotation != 0 { page.rotation = 0 }
             context.saveGState()
             page.draw(with: .mediaBox, to: context)
             context.restoreGState()
+            if rotation != 0 { page.rotation = rotation }
 
             var drawnRadioGroups = Set<String>()
             for annotation in widgets where annotation.widgetFieldType != .text {
@@ -197,14 +267,14 @@ enum PDFFormSupport {
               flattenedDocument.pageCount == document.pageCount else {
             throw FormError.invalidPDF
         }
-        try copyNonWidgetAnnotations(from: document, to: flattenedDocument)
+        try restorePageDetails(from: document, to: flattenedDocument)
         guard let flattenedData = PDFSerializer.data(from: flattenedDocument) else {
             throw FormError.invalidPDF
         }
         return flattenedData
     }
 
-    private static func apply(_ override: PDFFormValueOverride, to annotation: PDFAnnotation) {
+    static func apply(_ override: PDFFormValueOverride, to annotation: PDFAnnotation) {
         if annotation.widgetFieldType == .button {
             annotation.buttonWidgetState = override.buttonIsOn ? .onState : .offState
         } else {
@@ -217,8 +287,11 @@ enum PDFFormSupport {
 
     private static func overrideMatches(_ override: PDFFormValueOverride,
                                         annotation: PDFAnnotation) -> Bool {
-        guard override.fieldName == annotation.fieldName,
-              override.fieldType == annotation.widgetFieldType.rawValue else { return false }
+        guard override.fieldType == annotation.widgetFieldType.rawValue else { return false }
+        if annotation.widgetFieldType == .button {
+            guard override.buttonType == annotation.widgetControlType,
+                  override.onState == annotation.buttonWidgetStateString else { return false }
+        }
         let lhs = override.bounds.standardized
         let rhs = annotation.bounds.standardized
         let tolerance: CGFloat = 0.5
@@ -281,7 +354,7 @@ enum PDFFormSupport {
         context.restoreGState()
     }
 
-    private static func copyNonWidgetAnnotations(from source: PDFDocument, to destination: PDFDocument) throws {
+    private static func restorePageDetails(from source: PDFDocument, to destination: PDFDocument) throws {
         guard source.pageCount == destination.pageCount else {
             throw FormError.invalidPDF
         }
@@ -290,6 +363,10 @@ enum PDFFormSupport {
                   let destinationPage = destination.page(at: pageIndex) else {
                 throw FormError.invalidPDF
             }
+            for box in [PDFDisplayBox.cropBox, .bleedBox, .trimBox, .artBox] {
+                destinationPage.setBounds(sourcePage.bounds(for: box), for: box)
+            }
+            destinationPage.rotation = sourcePage.rotation
             for annotation in sourcePage.annotations where !annotation.isPDFWidget {
                 guard let copied = annotation.copy() as? PDFAnnotation else {
                     throw FormError.invalidPDF
@@ -328,6 +405,10 @@ enum PDFFormSupport {
 }
 
 extension PDFAnnotation {
+    var isSupportedFormAnswer: Bool {
+        widgetFieldType == .text || (widgetFieldType == .button && widgetControlType == .checkBoxControl)
+    }
+
     var isPDFWidget: Bool {
         type == "Widget" || !widgetFieldType.rawValue.isEmpty
     }

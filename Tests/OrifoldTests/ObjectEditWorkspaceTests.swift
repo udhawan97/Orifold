@@ -809,6 +809,31 @@ final class ObjectEditWorkspaceTests: XCTestCase {
                       "self-healing lost the text lane")
     }
 
+    func testSaveChecksFormOwnershipBeforeReplayAndKeepsTheRegeneratedPageShared() throws {
+        let model = try makeViewModel(data: makeMixedEditingFormFixture())
+        let ref = try XCTUnwrap(model.document.workspace.pageOrder.first)
+        let image = try XCTUnwrap(model.objectMap(for: ref).objects.first { $0.objectType == .imageXObject })
+        XCTAssertTrue(model.applyObjectEdit([transformOp(image, ref: ref, member: ref.memberDocId, dx: 12, dy: 4)]))
+        let canvas = model.combinedPDF
+        let page = try XCTUnwrap(canvas.page(at: 1))
+        try XCTUnwrap(page.annotations.first(where: \.isPDFWidget)).widgetStringValue = "Edited"
+        for stamp in page.annotations where BakeStamp.isStamp(stamp) { page.removeAnnotation(stamp) }
+        let before = model.document.memberPDFData
+        model.combinedPDF = PDFDocument()
+        XCTAssertThrowsError(try model.dataForPDFExport())
+        XCTAssertEqual(model.document.memberPDFData, before)
+        XCTAssertTrue(model.loadedPDFs.first?.1.page(at: 0) === page)
+        model.combinedPDF = canvas
+        for _ in 0..<2 {
+            let snapshot = try model.document.snapshot(contentType: .pdf)
+            let bytes = try XCTUnwrap(snapshot.memberPDFData[ref.memberDocId])
+            let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+            XCTAssertEqual(PDFFormSupport.supportedAnswers(in: pdf).first?.stringValue, "Edited")
+            XCTAssertTrue(model.combinedPDF.page(at: 1) === model.loadedPDFs.first?.1.page(at: 0))
+            XCTAssertFalse(model.combinedPDF.page(at: 1) === page)
+        }
+    }
+
     func testMemberReplayPreservesAnnotationsOnUneditedSiblingPages() throws {
         let vm = try makeViewModel(data: makeTwoPageFixture())
         let refs = vm.document.workspace.pageOrder

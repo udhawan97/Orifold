@@ -157,6 +157,41 @@ enum QPDFService {
         }
     }
 
+    /// A fresh PDFKit assembly keeps the widgets but drops the catalog's field list.
+    /// Reference the actual terminal annotations so other readers can find their answers.
+    static func indexingFormWidgets(in data: Data, count: Int) -> Data? {
+        withQPDF(data, description: "index-form-widgets") { qpdf in
+            guard !hasErrors(qpdf_check_pdf(qpdf)) else { return nil }
+            let root = qpdf_get_root(qpdf)
+            guard !hasKey(qpdf, root, "/AcroForm") else { return data }
+            let fields = qpdf_oh_new_array(qpdf)
+            let pageCount = qpdf_get_num_pages(qpdf)
+            guard pageCount > 0 else { return nil }
+            for index in 0..<pageCount {
+                let page = qpdf_get_page_n(qpdf, numericCast(index))
+                guard hasKey(qpdf, page, "/Annots") else { continue }
+                let annotations = qpdf_oh_get_key(qpdf, page, "/Annots")
+                guard qpdf_oh_is_array(qpdf, annotations) == QPDF_TRUE else { return nil }
+                for offset in 0..<qpdf_oh_get_array_n_items(qpdf, annotations) {
+                    let item = qpdf_oh_get_array_item(qpdf, annotations, offset)
+                    guard qpdf_oh_is_dictionary(qpdf, item) == QPDF_TRUE,
+                          qpdf_oh_is_name_and_equals(
+                            qpdf, qpdf_oh_get_key(qpdf, item, "/Subtype"), "/Widget"
+                          ) == QPDF_TRUE else { continue }
+                    guard qpdf_oh_is_indirect(qpdf, item) == QPDF_TRUE, hasKey(qpdf, item, "/T"),
+                          hasKey(qpdf, item, "/FT"), !hasKey(qpdf, item, "/Parent"),
+                          !hasKey(qpdf, item, "/Kids") else { return nil }
+                    qpdf_oh_append_item(qpdf, fields, item)
+                }
+            }
+            guard qpdf_oh_get_array_n_items(qpdf, fields) == count else { return nil }
+            let form = qpdf_oh_new_dictionary(qpdf)
+            replaceKey(qpdf, in: form, key: "/Fields", value: fields)
+            replaceKey(qpdf, in: root, key: "/AcroForm", value: form)
+            return write(qpdf) { _ in }
+        }
+    }
+
     /// Carries labels across a same-order PDFKit serialization without replacing its outline.
     /// Page selection must adjust the number tree before this same-layout bridge is used.
     static func preservingPageLabels(in destinationData: Data, from sourceData: Data) -> Data? {

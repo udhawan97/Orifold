@@ -274,6 +274,7 @@ struct BakedExportPayload: Sendable {
     /// nil skips a rewrite; an explicitly empty list clears existing source bookmarks.
     let outline: [PDFOutlineReader.OutlineNode]?
     let attachments: [WorkspaceViewModel.CollectedAttachment]
+    var editableAnswers: [PDFFormValueOverride] = []
 }
 
 /// Stages of the byte-only export tail, in the order they run. Drives the progress
@@ -1765,7 +1766,7 @@ final class WorkspaceViewModel {
               destination >= 0,
               destination <= loadedPDFs.count else { return }
 
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return }
         loadedPDFs.move(fromOffsets: IndexSet(validSource), toOffset: destination)
         let loadedIds = Set(loadedPDFs.map(\.0.id))
         let unloadedDocuments = document.workspace.documents.filter { !loadedIds.contains($0.id) }
@@ -1790,7 +1791,7 @@ final class WorkspaceViewModel {
 
     private func removeDocuments(withIDs removedIds: Set<UUID>) {
         guard !removedIds.isEmpty else { return }
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return }
         let removedPageRefIDs = Set(document.workspace.documents
             .filter { removedIds.contains($0.id) }
             .flatMap(\.pageRefs))
@@ -1925,35 +1926,45 @@ final class WorkspaceViewModel {
         var canonicalPDFData: [UUID: Data]
         var livePDFData: [UUID: Data]
         // A shared page can have a newer answer than its serialized AcroForm.
-        var textAnswers: [UUID: [PDFFormValueOverride]]
+        var formAnswers: [UUID: [PDFFormValueOverride]]
 
-        func restoredPDFs(for members: [MemberDocument], fallback: [UUID: Data] = [:]) throws -> [(MemberDocument, PDFDocument)] {
+        func restoredPDFs(for members: [MemberDocument]) throws -> [(MemberDocument, PDFDocument)] {
             try members.map { member in
-                guard let data = livePDFData[member.id] ?? fallback[member.id],
+                guard let data = livePDFData[member.id],
                       let pdf = PDFDocument(data: data) else { throw PDFFormSupport.FormError.invalidPDF }
-                if let answers = textAnswers[member.id] {
-                    try PDFFormSupport.applyTextAnswers(answers, to: pdf)
+                if let answers = formAnswers[member.id] {
+                    try PDFFormSupport.applyAnswers(answers, to: pdf)
                 }
                 return (member, pdf)
             }
         }
     }
 
-    private func captureMemberTimelineSnapshot() -> MemberTimelineSnapshot {
-        // Capture canonical bytes before currentPDFData reconciles live form values.
-        let canonicalPDFData = document.memberPDFData
-        return MemberTimelineSnapshot(
-            canonicalPDFData: canonicalPDFData,
+    private func captureMemberTimelineSnapshot() -> MemberTimelineSnapshot? {
+        guard (try? validateFormPageOwnership()) != nil else {
+            editingStatus = .warning(PDFFormSupport.FormError.unmatchedAnswers.localizedDescription)
+            return nil
+        }
+        var answers: [UUID: [PDFFormValueOverride]] = [:]
+        for (member, pdf) in loadedPDFs {
+            let fields = PDFFormSupport.supportedAnswers(in: pdf)
+            if !fields.isEmpty { answers[member.id] = fields }
+        }
+        let snapshot = MemberTimelineSnapshot(
+            canonicalPDFData: document.memberPDFData,
             livePDFData: currentPDFData(),
-            textAnswers: loadedPDFs.reduce(into: [:]) { values, loaded in
-                let answers = PDFFormSupport.textAnswers(in: loaded.1)
-                if !answers.isEmpty { values[loaded.0.id] = answers }
-            }
+            formAnswers: answers
         )
+        // Rollback cannot depend on a field mapping we have not verified yet.
+        if !answers.isEmpty, (try? snapshot.restoredPDFs(for: document.workspace.documents)) == nil {
+            editingStatus = .warning(PDFFormSupport.FormError.unmatchedAnswers.localizedDescription)
+            return nil
+        }
+        return snapshot
     }
 
-    private func captureOrderSnapshot() -> OrderSnapshot {
-        let memberTimeline = captureMemberTimelineSnapshot()
+    private func captureOrderSnapshot() -> OrderSnapshot? {
+        guard let memberTimeline = captureMemberTimelineSnapshot() else { return nil }
         return OrderSnapshot(
             modifiedAt: document.workspace.modifiedAt,
             selectedPageRefID: selectedPageRefID,
@@ -1988,9 +1999,9 @@ final class WorkspaceViewModel {
         // Register the inverse so the restore itself is redoable — undo closures that
         // register nothing leave NSUndoManager's redo stack empty, which silently made
         // every order-snapshot operation (page delete/move/duplicate, document reorder,
-        // OCR, form reset) un-redoable after its undo.
+        // OCR) un-redoable after its undo.
         if registersInverse {
-            let inverse = captureOrderSnapshot()
+            guard let inverse = captureOrderSnapshot() else { return }
             registerIsolatedUndo {
                 undoManager?.registerUndo(withTarget: self) { vm in
                     guard vm.canPerformUndoMutation() else { return }
@@ -2087,7 +2098,6 @@ final class WorkspaceViewModel {
     }
 
     private func currentPDFData() -> [UUID: Data] {
-        reconcileLiveFormValuesWithLoadedPages()
         var result: [UUID: Data] = [:]
         for (member, pdf) in loadedPDFs {
             if let data = PDFSerializer.data(from: pdf) {
@@ -2098,7 +2108,8 @@ final class WorkspaceViewModel {
                 // snapshot bytes against the still-live document just as the export lane
                 // does below.
                 result[member.id] = PDFOutlineBuilder.reanchoring(data, toOutlineOf: pdf) ?? data
-            } else if let existingData = document.memberPDFData[member.id] {
+            } else if PDFFormSupport.supportedAnswers(in: pdf).isEmpty,
+                      let existingData = document.memberPDFData[member.id] {
                 result[member.id] = existingData
             }
         }
@@ -2115,12 +2126,15 @@ final class WorkspaceViewModel {
             }
             attachments[member.id] = try AttachmentsService.capture(in: data)
         }
+        try validateFormPageOwnership()
         try reconcileCommittedEditsForOutput()
-        reconcileLiveFormValuesWithLoadedPages()
         var result: [UUID: Data] = [:]
         for (member, pdf) in loadedPDFs {
             guard let data = PDFFormSupport.serializedMemberData(from: pdf),
                   PDFDocument(data: data)?.pageCount == pdf.pageCount else {
+                if !PDFFormSupport.supportedAnswers(in: pdf).isEmpty {
+                    throw PDFFormSupport.FormError.unmatchedAnswers
+                }
                 throw PDFKitEngine.ExportAssemblyError.unreadableMember(member.displayName)
             }
             // Serializing a long-held document writes its bookmark destinations one page
@@ -2142,57 +2156,32 @@ final class WorkspaceViewModel {
         return result
     }
 
-    /// PDFKit edits form widgets on the assembled document shown by `PDFView`, not on
-    /// the member documents that are serialized for save/export. Reconcile the live
-    /// widget values back into their source pages immediately before either byte lane is
-    /// read, otherwise a value can remain visible in the app while a flattened export
-    /// silently writes the field's older value.
-    private func reconcileLiveFormValuesWithLoadedPages() {
-        let livePages = (0..<combinedPDF.pageCount).compactMap { index -> PDFPage? in
-            guard let page = combinedPDF.page(at: index), !(page is BoundaryPage) else { return nil }
-            return page
-        }
-        guard livePages.count == document.workspace.pageOrder.count else { return }
-
-        for (workspacePageIndex, pageRef) in document.workspace.pageOrder.enumerated() {
-            guard let loadedIndex = loadedPDFs.firstIndex(where: { $0.0.id == pageRef.memberDocId }),
-                  let sourcePageIndex = loadedPDFs[loadedIndex].0.pageRefs.firstIndex(of: pageRef.id),
-                  let sourcePage = loadedPDFs[loadedIndex].1.page(at: sourcePageIndex) else {
-                continue
-            }
-
-            let liveWidgets = livePages[workspacePageIndex].annotations.filter(\.isPDFWidget)
-            let sourceWidgets = sourcePage.annotations.filter(\.isPDFWidget)
-            guard !liveWidgets.isEmpty, !sourceWidgets.isEmpty else { continue }
-
-            var unmatchedLiveIndices = IndexSet(integersIn: liveWidgets.indices)
-            for (sourceIndex, sourceWidget) in sourceWidgets.enumerated() {
-                let matchingIndex = unmatchedLiveIndices.first { liveIndex in
-                    widgetsMatch(sourceWidget, liveWidgets[liveIndex])
-                } ?? (unmatchedLiveIndices.contains(sourceIndex) ? sourceIndex : unmatchedLiveIndices.first)
-                guard let matchingIndex else { continue }
-
-                let liveWidget = liveWidgets[matchingIndex]
-                unmatchedLiveIndices.remove(matchingIndex)
-                if sourceWidget.widgetFieldType == .button {
-                    sourceWidget.buttonWidgetState = liveWidget.buttonWidgetState
-                } else {
-                    sourceWidget.widgetStringValue = liveWidget.widgetStringValue
+    /// The canvas shares member pages. Never copy an answer from a detached page,
+    /// even if its fields have exactly the same names and bounds.
+    private func validateFormPageOwnership() throws {
+        let displayed = (0..<combinedPDF.pageCount).compactMap { combinedPDF.page(at: $0) }
+            .filter { !($0 is BoundaryPage) }
+        let order = document.workspace.pageOrder
+        guard displayed.count == order.count else { throw PDFFormSupport.FormError.unmatchedAnswers }
+        var index = 0
+        for (member, pdf) in loadedPDFs {
+            guard pdf.pageCount == member.pageRefs.count else { throw PDFFormSupport.FormError.unmatchedAnswers }
+            for (local, id) in member.pageRefs.enumerated() {
+                guard index < order.count, order[index].memberDocId == member.id,
+                      order[index].id == id, let page = pdf.page(at: local) else {
+                    throw PDFFormSupport.FormError.unmatchedAnswers
                 }
+                // OCR can replace a scan before the canvas refreshes. Only a detached
+                // page carrying a widget on either side can disagree about an answer.
+                if displayed[index] !== page,
+                   page.annotations.contains(where: \.isPDFWidget)
+                    || displayed[index].annotations.contains(where: \.isPDFWidget) {
+                    throw PDFFormSupport.FormError.unmatchedAnswers
+                }
+                index += 1
             }
         }
-    }
-
-    private func widgetsMatch(_ lhs: PDFAnnotation, _ rhs: PDFAnnotation) -> Bool {
-        guard lhs.fieldName == rhs.fieldName,
-              lhs.widgetFieldType == rhs.widgetFieldType else { return false }
-        let lhsBounds = lhs.bounds.standardized
-        let rhsBounds = rhs.bounds.standardized
-        let tolerance: CGFloat = 0.5
-        return abs(lhsBounds.minX - rhsBounds.minX) <= tolerance
-            && abs(lhsBounds.minY - rhsBounds.minY) <= tolerance
-            && abs(lhsBounds.width - rhsBounds.width) <= tolerance
-            && abs(lhsBounds.height - rhsBounds.height) <= tolerance
+        guard index == order.count else { throw PDFFormSupport.FormError.unmatchedAnswers }
     }
 
     private func registerUndo(snapshot: OrderSnapshot, actionName: String) {
@@ -2228,8 +2217,8 @@ final class WorkspaceViewModel {
         undoManager.groupsByEvent = priorGroupsByEvent
     }
 
-    private func captureInlineTextEditSnapshot() -> InlineTextEditSnapshot {
-        let memberTimeline = captureMemberTimelineSnapshot()
+    private func captureInlineTextEditSnapshot() -> InlineTextEditSnapshot? {
+        guard let memberTimeline = captureMemberTimelineSnapshot() else { return nil }
         return InlineTextEditSnapshot(
             editStates: document.workspace.pageEditStates,
             objectEditStates: document.workspace.objectEditStates,
@@ -2242,13 +2231,18 @@ final class WorkspaceViewModel {
     }
 
     private func restoreInlineTextEditSnapshot(_ snapshot: InlineTextEditSnapshot, actionName: String) {
-        guard let restored = try? snapshot.memberTimeline.restoredPDFs(
-            for: document.workspace.documents, fallback: document.memberPDFData
-        ) else {
+        guard var inverse = captureInlineTextEditSnapshot() else { return }
+        // A member imported later belongs to the current timeline, including its unsaved answers.
+        var timeline = snapshot.memberTimeline
+        for (id, data) in inverse.memberTimeline.livePDFData where timeline.livePDFData[id] == nil {
+            timeline.livePDFData[id] = data
+            timeline.formAnswers[id] = inverse.memberTimeline.formAnswers.removeValue(forKey: id)
+            inverse.memberTimeline.livePDFData.removeValue(forKey: id)
+        }
+        guard let restored = try? timeline.restoredPDFs(for: document.workspace.documents) else {
             editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
             return
         }
-        let inverse = captureInlineTextEditSnapshot()
         document.workspace.pageEditStates = snapshot.editStates
         document.workspace.objectEditStates = snapshot.objectEditStates
         objectBaseData = snapshot.objectBaseData
@@ -3219,32 +3213,49 @@ final class WorkspaceViewModel {
 
     func resetFormFields() {
         guard canPerformMutatingAction(), formSummary.containsForm else { return }
-        let snapshot = captureOrderSnapshot()
-        guard (try? snapshot.memberTimeline.restoredPDFs(for: snapshot.documents)) != nil else {
-            editingStatus = .warning(PDFFormSupport.FormError.invalidPDF.localizedDescription)
-            return
-        }
-        var changed = false
-        for (_, pdf) in loadedPDFs {
-            for pageIndex in 0..<pdf.pageCount {
-                guard let page = pdf.page(at: pageIndex) else { continue }
-                for annotation in page.annotations where annotation.isPDFWidget {
-                    if annotation.widgetFieldType == .button {
-                        if annotation.buttonWidgetState != .offState {
-                            annotation.buttonWidgetState = .offState
-                            changed = true
-                        }
-                    } else if !(annotation.widgetStringValue ?? "").isEmpty {
-                        annotation.widgetStringValue = ""
-                        changed = true
-                    }
-                }
+        var cleared: [UUID: [PDFFormValueOverride]] = [:]
+        for (member, pdf) in loadedPDFs {
+            for var field in PDFFormSupport.valueOverrides(in: pdf) {
+                field.buttonIsOn = false
+                field.stringValue = ""
+                cleared[member.id, default: []].append(field)
             }
         }
-        guard changed else { return }
+        applyFormReset(cleared)
+    }
+
+    /// Imports do not add an undo step. Restoring a workspace snapshot here would
+    /// discard documents added after Reset, including their unsaved answers.
+    private func applyFormReset(_ answers: [UUID: [PDFFormValueOverride]]) {
+        var inverse: [UUID: [PDFFormValueOverride]] = [:]
+        var changes: [(PDFFormValueOverride, PDFAnnotation)] = []
+        do {
+            try validateFormPageOwnership()
+            for (id, fields) in answers {
+                guard let pdf = loadedPDFs.first(where: { $0.0.id == id })?.1 else {
+                    throw PDFFormSupport.FormError.unmatchedAnswers
+                }
+                for (field, widget) in try PDFFormSupport.answerChanges(fields, in: pdf, scope: .reset) {
+                    var previous = field
+                    previous.buttonIsOn = widget.buttonWidgetState == .onState
+                    previous.stringValue = widget.widgetStringValue
+                    inverse[id, default: []].append(previous)
+                    changes.append((field, widget))
+                }
+            }
+        } catch {
+            editingStatus = .warning(error.localizedDescription)
+            return
+        }
+        guard !changes.isEmpty else { return }
+        for (field, widget) in changes { PDFFormSupport.apply(field, to: widget) }
         markAnnotationsModified()
         refreshFormSummary()
-        registerUndo(snapshot: snapshot, actionName: "Reset form")
+        undoManager?.registerUndo(withTarget: self) { [inverse] model in
+            guard model.canPerformUndoMutation() else { return }
+            model.applyFormReset(inverse)
+        }
+        undoManager?.setActionName("Reset form")
     }
 
     // MARK: - Searchable scans
@@ -3594,7 +3605,7 @@ final class WorkspaceViewModel {
     /// the destination would drop catalog-level structures such as attachments and `/PageLabels`
     /// before the preservation-first OCR writer ever saw them.
     func currentPDFDataForOCR() throws -> [UUID: Data] {
-        reconcileLiveFormValuesWithLoadedPages()
+        try validateFormPageOwnership()
         var result: [UUID: Data] = [:]
         for (member, pdf) in loadedPDFs {
             guard let structuralData = document.memberPDFData[member.id],
@@ -4808,7 +4819,7 @@ final class WorkspaceViewModel {
             return false
         }
 
-        let previousSnapshot = captureInlineTextEditSnapshot()
+        guard let previousSnapshot = captureInlineTextEditSnapshot() else { return false }
         var operation = PDFTextEditOperation(
             pageRefID: pageRef.id,
             sourceBlockID: sourceBlock.id,
@@ -5021,7 +5032,7 @@ final class WorkspaceViewModel {
         let affectedMembers = Set(operations.compactMap { workspacePageRef($0.pageRefID)?.memberDocId })
         guard !affectedMembers.isEmpty else { return false }
 
-        let snapshot = captureInlineTextEditSnapshot()
+        guard let snapshot = captureInlineTextEditSnapshot() else { return false }
         // Replay replaces array entries with new documents. Keep the original
         // instances for rollback, including any unsaved text in shared widgets.
         let previousLoadedPDFs = loadedPDFs
@@ -5119,7 +5130,10 @@ final class WorkspaceViewModel {
             )
             return false
         }
-        guard let freshPDF = PDFDocument(data: result.data) else { return false }
+        let answers = PDFFormSupport.supportedAnswers(in: loadedPDFs[loadedIndex].1)
+        guard let freshPDF = PDFDocument(data: result.data),
+              answers.isEmpty || (try? PDFFormSupport.applyAnswers(answers, to: freshPDF)) == false
+        else { return false }
 
         document.memberPDFData[memberID] = result.data
         loadedPDFs[loadedIndex] = (loadedPDFs[loadedIndex].0, freshPDF)
@@ -5601,10 +5615,15 @@ final class WorkspaceViewModel {
     }
 
     private func reconcileCommittedEditsForOutput() throws {
+        let previousPDFs = loadedPDFs
+        let previousBytes = document.memberPDFData
         let result = reconcileCommittedEdits()
         guard result.failedMemberIDs.isEmpty else {
+            loadedPDFs = previousPDFs
+            document.memberPDFData = previousBytes
             throw CommittedEditReplayError(memberIDs: result.failedMemberIDs)
         }
+        if result.regeneratedPages > 0 { rebuild() }
     }
 
     private func reconcileCommittedEdits() -> CommittedEditReconciliation {
@@ -5782,7 +5801,7 @@ final class WorkspaceViewModel {
               let pageRef = document.workspace.pageOrder.first(where: { $0.id == pageRefID }) else {
             return false
         }
-        let previousSnapshot = captureInlineTextEditSnapshot()
+        guard let previousSnapshot = captureInlineTextEditSnapshot() else { return false }
         var remaining = document.workspace.pageEditStates[stateIndex].operations
         remaining.removeAll(where: matches)
         if remaining.isEmpty {
@@ -5820,7 +5839,7 @@ final class WorkspaceViewModel {
     @discardableResult
     func revertAllInlineTextEdits() -> Bool {
         guard canPerformMutatingAction(), hasInlineTextEdits else { return false }
-        let previousSnapshot = captureInlineTextEditSnapshot()
+        guard let previousSnapshot = captureInlineTextEditSnapshot() else { return false }
         let states = document.workspace.pageEditStates
         document.workspace.pageEditStates = []
         var failedPageRefIDs: [UUID] = []
@@ -7995,16 +8014,11 @@ final class WorkspaceViewModel {
         // them BEFORE reconcile/replay can regenerate member bytes from the
         // page-content lanes, then re-graft them below.
         let preservedAttachments = try collectMemberAttachments()
-        // Belt-and-braces against any in-session ops↔bytes divergence: exported bytes must
-        // reflect every committed edit operation, so verify (and self-heal) right before
-        // they leave the app rather than trusting accumulated state.
-        try reconcileCommittedEditsForOutput()
-        let liveFormValueOverrides = options.lockFormAnswers
-            ? PDFFormSupport.valueOverrides(in: combinedPDF)
-            : []
+        let memberData = try currentPDFDataForExport()
+        let liveFormValueOverrides = PDFFormSupport.valueOverrides(in: combinedPDF)
         let snapshot = WorkspacePackage(
             workspace: document.workspace,
-            memberPDFData: try currentPDFDataForExport(),
+            memberPDFData: memberData,
             sourcePayloads: document.sourcePayloads,
             originalMemberPDFData: pristineDataForMembersWithCommittedEdits()
         )
@@ -8033,7 +8047,8 @@ final class WorkspaceViewModel {
                 ).data
             }
         }
-        return BakedExportPayload(baked: baked, outline: outlineNodes, attachments: preservedAttachments)
+        return BakedExportPayload(baked: baked, outline: outlineNodes, attachments: preservedAttachments,
+                                  editableAnswers: options.lockFormAnswers ? [] : liveFormValueOverrides)
     }
 
     /// Byte-only half: impose, write bookmarks, re-graft attachments, sanitize, encrypt.
@@ -8084,7 +8099,8 @@ final class WorkspaceViewModel {
         let attachedData = try Self.reinjectingAttachments(preservedAttachments, into: outlinedData)
         try checkCancellation()
         progress?(0.75, .sanitize)
-        let sanitizedData = try Self.sanitized(attachedData, options: options.sanitization)
+        let sanitized = try Self.sanitized(attachedData, options: options.sanitization)
+        let sanitizedData = try PDFFormSupport.verifiedEditableData(sanitized, expected: payload.editableAnswers)
         guard let encryption = options.encryption else {
             progress?(1, .finishing)
             return sanitizedData
@@ -8352,7 +8368,8 @@ final class WorkspaceViewModel {
             let compressedPayload = BakedExportPayload(
                 baked: payload.baked.mapping { _ in result.data },
                 outline: payload.outline,
-                attachments: payload.attachments
+                attachments: payload.attachments,
+                editableAnswers: payload.editableAnswers
             )
             let finished: Data
             do {
@@ -9158,6 +9175,8 @@ final class WorkspaceViewModel {
             return L10n.string("error.export.invalidStampDecoration")
         case PDFDecorationExportBaker.BakeError.documentTooLargeForDecorationExport:
             return L10n.string("error.export.documentTooLargeForDecoration")
+        case PDFFormSupport.FormError.unmatchedAnswers:
+            return error.localizedDescription
         case PDFFormSupport.FormError.invalidPDF:
             return L10n.string("error.export.formInvalidPDF")
         case PDFFormSupport.FormError.pageOrderMismatch:
@@ -10103,7 +10122,7 @@ final class WorkspaceViewModel {
               let localIdx = localIndex(ref: ref, memberIndex: lookup.documentIndex),
               lookup.pdf.page(at: localIdx) != nil else { return }
 
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return }
         let pdf = lookup.pdf
         pdf.removePage(at: localIdx)
         document.workspace.pageOrder.removeAll { $0.id == ref.id }
@@ -10161,7 +10180,7 @@ final class WorkspaceViewModel {
         let orderedRefs = document.workspace.pageOrder.filter { uniqueIDs.contains($0.id) }
         guard !orderedRefs.isEmpty else { return }
 
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return }
         for ref in orderedRefs.reversed() {
             guard let lookup = memberPDF(for: ref),
                   let localIdx = localIndex(ref: ref, memberIndex: lookup.documentIndex),
@@ -10220,7 +10239,7 @@ final class WorkspaceViewModel {
         let uniqueIDs = Set(refs.map(\.id))
         let orderedRefs = document.workspace.pageOrder.filter { uniqueIDs.contains($0.id) }
         guard !orderedRefs.isEmpty else { return }
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return }
         for ref in orderedRefs {
             guard let lookup = memberPDF(for: ref),
                   let localIdx = localIndex(ref: ref, memberIndex: lookup.documentIndex),
@@ -10248,7 +10267,7 @@ final class WorkspaceViewModel {
         let uniqueIDs = Set(refs.map(\.id))
         let orderedRefs = document.workspace.pageOrder.filter { uniqueIDs.contains($0.id) }
         guard !orderedRefs.isEmpty else { return }
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return }
         for ref in orderedRefs.reversed() {
             guard let lookup = memberPDF(for: ref),
                   let localIdx = localIndex(ref: ref, memberIndex: lookup.documentIndex),
@@ -10785,7 +10804,7 @@ final class WorkspaceViewModel {
               let localIdx = localIndex(ref: ref, memberIndex: lookup.documentIndex),
               let page = lookup.pdf.page(at: localIdx) else { return false }
 
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return false }
         let pdf = lookup.pdf
         // Move in PDFDocument
         pdf.removePage(at: localIdx)
@@ -10855,7 +10874,7 @@ final class WorkspaceViewModel {
         }
 
         // PDFKit cross-document insertion cannot retain a valid field graph. Refuse before
-        // even capturing a snapshot (which reconciles live values), including forms on pages
+        // even capturing a snapshot, including forms on pages
         // that stay behind and newly added widgets not yet present in the canonical bytes.
         func isFormFree(_ pdf: PDFDocument, data: Data) -> Bool {
             guard QPDFService.hasAcroForm(data) == false else { return false }
@@ -10875,11 +10894,11 @@ final class WorkspaceViewModel {
               !zip(document.workspace.pageOrder, displayedPages).contains(where: { ref, page in
                   involvedMemberIDs.contains(ref.memberDocId) && page.annotations.contains(where: \.isPDFWidget)
               }) else {
-            showEditWarning(.serializationFailed)
+            showEditMessage(L10n.string("status.pageMove.formCheckFailed"), severity: .warning)
             return false
         }
 
-        let snapshot = captureOrderSnapshot()
+        guard let snapshot = captureOrderSnapshot() else { return false }
         sourceLookup.pdf.removePage(at: sourceLocalIdx)
         let targetInsertIndex = min(targetLocalIdx + 1, targetLookup.pdf.pageCount)
         targetLookup.pdf.insert(page, at: targetInsertIndex)

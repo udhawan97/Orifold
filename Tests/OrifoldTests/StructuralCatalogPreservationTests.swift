@@ -557,7 +557,7 @@ final class StructuralCatalogPreservationTests: XCTestCase {
                 XCTAssertEqual(vm.hasUnsavedChanges, beforeDirty)
                 XCTAssertEqual([undo.canUndo, undo.canRedo], beforeUndo)
                 XCTAssertEqual([undo.undoActionName, undo.redoActionName], beforeUndoNames)
-                XCTAssertEqual(vm.editingStatus?.message, PDFTextEditWarning.serializationFailed.message)
+                XCTAssertEqual(vm.editingStatus?.message, L10n.string("status.pageMove.formCheckFailed"))
                 if history == "undo" { undo.undo(); XCTAssertEqual(probe.value, 0) }
                 else { undo.redo(); XCTAssertEqual(probe.value, 1) }
             }
@@ -606,17 +606,264 @@ final class StructuralCatalogPreservationTests: XCTestCase {
         let field = try XCTUnwrap(BakeStamp.userAnnotations(on: page).first { $0.isPDFWidget })
         field.widgetStringValue = "Unsaved"
         vm.resetFormFields()
-        XCTAssertEqual(PDFFormSupport.textAnswers(in: vm.combinedPDF).first?.stringValue ?? "", "")
+        XCTAssertEqual(PDFFormSupport.supportedAnswers(in: vm.combinedPDF).first?.stringValue ?? "", "")
         undo.undo()
-        let restored = try XCTUnwrap(PDFFormSupport.textAnswers(in: vm.combinedPDF).first)
+        let restored = try XCTUnwrap(PDFFormSupport.supportedAnswers(in: vm.combinedPDF).first)
         XCTAssertEqual(restored.stringValue, "Unsaved")
         var mismatch = restored
         mismatch.bounds.origin.x += 12
         let detached = try XCTUnwrap(PDFDocument(data: try formFixture(pageCount: 1, fieldPage: 0)))
-        XCTAssertThrowsError(try PDFFormSupport.applyTextAnswers([mismatch], to: detached))
-        XCTAssertEqual(PDFFormSupport.textAnswers(in: detached).first?.stringValue, "Initial answer")
+        XCTAssertThrowsError(try PDFFormSupport.applyAnswers([mismatch], to: detached))
+        XCTAssertEqual(PDFFormSupport.supportedAnswers(in: detached).first?.stringValue, "Initial answer")
         undo.redo()
-        XCTAssertEqual(try XCTUnwrap(PDFFormSupport.textAnswers(in: vm.combinedPDF).first).stringValue ?? "", "")
+        XCTAssertEqual(try XCTUnwrap(PDFFormSupport.supportedAnswers(in: vm.combinedPDF).first).stringValue ?? "", "")
+    }
+
+    func testCheckboxAnswersSurviveSaveExportOCRAndResetHistory() throws {
+        for initial in [false, true] {
+            let source = try checkboxFixture(checked: initial)
+            let file = FileWrapper(regularFileWithContents: source)
+            file.preferredFilename = "Consent.pdf"
+            let store = WorkspaceFingerprintStore(directory: try directory())
+            let doc = try WorkspaceDocument(testingFile: file, contentType: .pdf, filename: file.preferredFilename,
+                                            fingerprintStore: store)
+            let model = WorkspaceViewModel(document: doc)
+            model.isReaderMode = !initial
+            let undo = UndoManager()
+            model.undoManager = undo
+            let member = try XCTUnwrap(doc.workspace.documents.first)
+            let box = try XCTUnwrap(model.combinedPDF.page(at: 1)?.annotations.first(where: \.isPDFWidget))
+            XCTAssertEqual(box.widgetControlType, .checkBoxControl)
+            XCTAssertEqual(box.buttonWidgetStateString, "Consent")
+            for expected in [initial, !initial] {
+                if expected != initial { box.buttonWidgetState = expected ? .onState : .offState }
+                let snapshot = try doc.snapshot(contentType: .pdf)
+                let saved = try doc.savedFileWrapper(from: snapshot)
+                let reopened = try WorkspaceDocument(testingFile: saved, contentType: .pdf, filename: "Saved.pdf",
+                                                     fingerprintStore: store)
+                let editable = try model.dataForPDFExport()
+                let savedData = try XCTUnwrap(saved.regularFileContents)
+                let ocr = try XCTUnwrap(model.currentPDFDataForOCR()[member.id])
+                for bytes in [savedData, editable, ocr, try XCTUnwrap(reopened.memberPDFData[member.id])] {
+                    let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+                    let widget = try XCTUnwrap(pdf.page(at: 0)?.annotations.first(where: \.isPDFWidget))
+                    XCTAssertEqual(widget.buttonWidgetState == .onState, expected)
+                    XCTAssertEqual(widget.buttonWidgetStateString, "Consent")
+                    XCTAssertEqual(widget.value(forAnnotationKey: .widgetValue) as? String,
+                                   expected ? "Consent" : "Off")
+                }
+                for bytes in [savedData, editable] {
+                    XCTAssertEqual(QPDFService.hasAcroForm(bytes), true)
+                    XCTAssertTrue(QPDFService.formFieldsReferencePageAnnotations(bytes))
+                }
+                let locked = try model.dataForPDFExport(options: WorkspaceExportOptions(lockFormAnswers: true))
+                let page = try XCTUnwrap(PDFDocument(data: locked)?.page(at: 0))
+                try assertLockedCheckbox(page, checked: expected)
+            }
+            if !initial {
+                model.resetFormFields()
+                XCTAssertEqual(PDFFormSupport.valueOverrides(in: model.combinedPDF).first?.buttonIsOn, false)
+                undo.undo()
+                XCTAssertEqual(PDFFormSupport.valueOverrides(in: model.combinedPDF).first?.buttonIsOn, true)
+                undo.redo()
+                XCTAssertEqual(PDFFormSupport.valueOverrides(in: model.combinedPDF).first?.buttonIsOn, false)
+            }
+        }
+    }
+
+    func testDuplicateNamesInDifferentMembersKeepIndependentAnswersAndDetachedCanvasCannotOverwriteThem() throws {
+        let data = try checkboxFixture(checked: false)
+        let model = try crossMemberModel(sourcePageCount: 1, sourceData: data, targetData: data,
+                                      includeSourceAttachment: false, targetPageCount: 1)
+        let first = try XCTUnwrap(model.combinedPDF.page(at: 1))
+        let second = try XCTUnwrap(model.combinedPDF.page(at: 3))
+        try XCTUnwrap(first.annotations.first(where: \.isPDFWidget)).buttonWidgetState = .onState
+        let saved = try model.document.savedFileWrapper(from: model.document.snapshot(contentType: .pdf))
+        for bytes in [try XCTUnwrap(saved.regularFileContents), try model.dataForPDFExport()] {
+            let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+            XCTAssertEqual(PDFFormSupport.valueOverrides(in: pdf).map(\.buttonIsOn), [true, false])
+            XCTAssertEqual(QPDFService.hasAcroForm(bytes), true)
+            XCTAssertTrue(QPDFService.formFieldsReferencePageAnnotations(bytes))
+        }
+        let locked = try model.dataForPDFExport(options: WorkspaceExportOptions(lockFormAnswers: true))
+        let flat = try XCTUnwrap(PDFDocument(data: locked))
+        XCTAssertTrue(PDFFormSupport.valueOverrides(in: flat).isEmpty)
+        try assertLockedCheckbox(XCTUnwrap(flat.page(at: 0)), checked: true)
+        try assertLockedCheckbox(XCTUnwrap(flat.page(at: 1)), checked: false)
+        let destination = try directory().appendingPathComponent("untouched.pdf")
+        try data.write(to: destination)
+        model.combinedPDF = PDFKitEngine().concatenate(documents: model.loadedPDFs.reversed())
+        XCTAssertThrowsError(try model.document.snapshot(contentType: .pdf))
+        XCTAssertThrowsError(try model.currentPDFDataForOCR())
+        XCTAssertFalse(model.saveFlattenedPDF(to: destination, options: WorkspaceExportOptions(lockFormAnswers: true)))
+        XCTAssertEqual(try Data(contentsOf: destination), data)
+        XCTAssertEqual(first.annotations.first(where: \.isPDFWidget)?.buttonWidgetState, .onState)
+        XCTAssertEqual(second.annotations.first(where: \.isPDFWidget)?.buttonWidgetState, .offState)
+    }
+
+    func testIdenticalTextFormsKeepIndependentAnswersWhenCombined() throws {
+        let data = try formFixture(pageCount: 1, fieldPage: 0)
+        let model = try crossMemberModel(sourcePageCount: 1, sourceData: data, targetData: data,
+                                      includeSourceAttachment: false, targetPageCount: 1)
+        let first = try XCTUnwrap(model.combinedPDF.page(at: 1)?.annotations.first(where: \.isPDFWidget))
+        let second = try XCTUnwrap(model.combinedPDF.page(at: 3)?.annotations.first(where: \.isPDFWidget))
+        first.widgetStringValue = "First"
+        second.widgetStringValue = "Second"
+        let saved = try model.document.savedFileWrapper(from: model.document.snapshot(contentType: .pdf))
+        for bytes in [try XCTUnwrap(saved.regularFileContents), try model.dataForPDFExport()] {
+            let answers = PDFFormSupport.supportedAnswers(in: try XCTUnwrap(PDFDocument(data: bytes)))
+            XCTAssertEqual(answers.map(\.fieldName), ["Existing field", "Existing field (2)"])
+            XCTAssertEqual(answers.map(\.stringValue), ["First", "Second"])
+            XCTAssertTrue(QPDFService.formFieldsReferencePageAnnotations(bytes))
+        }
+        let locked = try model.dataForPDFExport(options: WorkspaceExportOptions(lockFormAnswers: true))
+        let pdf = try XCTUnwrap(PDFDocument(data: locked))
+        XCTAssertTrue(PDFFormSupport.valueOverrides(in: pdf).isEmpty)
+        for (index, answer) in ["First", "Second"].enumerated() {
+            let text = PDFTextAnalysisEngine.readingOrderText(data: locked, pageIndex: index)
+            XCTAssertEqual(text.trimmingCharacters(in: .whitespacesAndNewlines), answer)
+        }
+    }
+
+    func testMatchingAllowsReorderingButRejectsWrongControlBeforeChangingAnyAnswer() throws {
+        let pdf = try XCTUnwrap(PDFDocument(data: checkboxFixture(checked: false)))
+        let page = try XCTUnwrap(pdf.page(at: 0))
+        let text = PDFAnnotation(bounds: CGRect(x: 10, y: 12, width: 150, height: 26),
+                                 forType: .widget, withProperties: nil)
+        text.widgetFieldType = .text
+        text.fieldName = "Notes"
+        text.widgetStringValue = "Original"
+        page.addAnnotation(text)
+        var answers = Array(PDFFormSupport.supportedAnswers(in: pdf).reversed())
+        let index = try XCTUnwrap(answers.firstIndex { $0.buttonType == .checkBoxControl })
+        let textIndex = try XCTUnwrap(answers.firstIndex { $0.fieldName == "Notes" })
+        answers[textIndex].stringValue = "Revised"
+        answers[index].buttonIsOn = true
+        for other in [PDFWidgetControlType.radioButtonControl, .pushButtonControl] {
+            answers[index].buttonType = other
+            XCTAssertThrowsError(try PDFFormSupport.applyAnswers(answers, to: pdf))
+            XCTAssertEqual(text.widgetStringValue, "Original")
+        }
+        answers[index].buttonType = .checkBoxControl
+        XCTAssertTrue(try PDFFormSupport.applyAnswers(answers, to: pdf))
+        XCTAssertEqual(text.widgetStringValue, "Revised")
+        XCTAssertEqual(page.annotations.first(where: { $0.widgetFieldType == .button })?.buttonWidgetState, .onState)
+    }
+
+    func testUndoOfEarlierTextEditPreservesAnAnswerInALaterImport() throws {
+        let model = try self.model()
+        let undo = try XCTUnwrap(retainedUndo)
+        let ref = try XCTUnwrap(model.document.workspace.pageOrder.first)
+        let page = try XCTUnwrap(model.loadedPDFs.first?.1.page(at: 0))
+        let block = try XCTUnwrap(PDFTextAnalysisEngine().analyze(
+            data: XCTUnwrap(model.document.memberPDFData[ref.memberDocId]), pageIndex: 0, pageRefID: ref.id,
+            fallbackPage: page).blocks.first)
+        XCTAssertTrue(model.applyInlineTextEdit(pageRef: ref, sourceBlock: block, replacementText: "Revised",
+            editedBounds: block.bounds, fontName: block.fontName, fontSize: block.fontSize,
+            textColor: .black, alignment: .left))
+        let file = try directory().appendingPathComponent("Later.pdf")
+        try checkboxFixture(checked: false).write(to: file)
+        model.addFile(from: file)
+        model.rebuild()
+        let box = try XCTUnwrap(model.loadedPDFs.last?.1.page(at: 0)?.annotations.first(where: \.isPDFWidget))
+        box.buttonWidgetState = .onState
+        undo.undo()
+        XCTAssertFalse(model.hasInlineTextEdits)
+        XCTAssertEqual(PDFFormSupport.valueOverrides(in: model.combinedPDF).first?.buttonIsOn, true)
+        let restored = try XCTUnwrap(model.loadedPDFs.last?.1.page(at: 0)?.annotations.first(where: \.isPDFWidget))
+        restored.buttonWidgetState = .offState
+        undo.redo()
+        XCTAssertTrue(model.hasInlineTextEdits)
+        XCTAssertEqual(PDFFormSupport.valueOverrides(in: model.combinedPDF).first?.buttonIsOn, false)
+    }
+
+    func testResetHistoryKeepsLaterImportsAndTheirLatestAnswersInSaveAndExport() throws {
+        let source = FileWrapper(regularFileWithContents: try checkboxFixture(checked: true))
+        let doc = try WorkspaceDocument(testingFile: source, contentType: .pdf, filename: "First.pdf",
+                                        fingerprintStore: WorkspaceFingerprintStore(directory: try directory()))
+        let model = WorkspaceViewModel(document: doc)
+        let undo = UndoManager()
+        model.undoManager = undo
+        model.resetFormFields()
+        let file = try directory().appendingPathComponent("Later.pdf")
+        try checkboxFixture(checked: false).write(to: file)
+        model.addFile(from: file)
+        model.rebuild()
+        let order = doc.workspace.pageOrder.map(\.id)
+        XCTAssertEqual(order.count, 2)
+        for expected in [true, false] {
+            let box = try XCTUnwrap(model.combinedPDF.page(at: 3)?.annotations.first(where: \.isPDFWidget))
+            box.buttonWidgetState = expected ? .onState : .offState
+            if expected { undo.undo() } else { undo.redo() }
+            XCTAssertEqual(doc.workspace.pageOrder.map(\.id), order)
+            let live = PDFFormSupport.supportedAnswers(in: model.combinedPDF)
+            XCTAssertEqual(live.map(\.buttonIsOn), [expected, expected])
+            let saved = try doc.savedFileWrapper(from: doc.snapshot(contentType: .pdf))
+            for bytes in [try XCTUnwrap(saved.regularFileContents), try model.dataForPDFExport()] {
+                let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+                XCTAssertEqual(pdf.pageCount, 2)
+                XCTAssertEqual(PDFFormSupport.supportedAnswers(in: pdf).map(\.buttonIsOn), [expected, expected])
+            }
+        }
+    }
+
+    func testLockedCheckboxKeepsItsPositionOnARotatedNonSquarePage() throws {
+        let pdf = try XCTUnwrap(PDFDocument(data: checkboxFixture(checked: true)))
+        let source = try XCTUnwrap(pdf.page(at: 0))
+        source.setBounds(CGRect(x: 0, y: 0, width: 260, height: 200), for: .mediaBox)
+        source.setBounds(CGRect(x: 10, y: 10, width: 240, height: 180), for: .cropBox)
+        try XCTUnwrap(source.annotations.first(where: \.isPDFWidget)).bounds.origin.x = 20
+        source.rotation = 90
+        let data = try XCTUnwrap(PDFSerializer.data(from: pdf))
+        let refs = [PageRef(memberDocId: UUID(), sourcePageIndex: 0)]
+        let locked = try PDFFormSupport.flattenedData(from: data, pageOrder: refs)
+        let result = try XCTUnwrap(PDFDocument(data: locked)?.page(at: 0))
+        XCTAssertEqual(result.rotation, 90)
+        XCTAssertEqual(result.bounds(for: .cropBox), source.bounds(for: .cropBox))
+        result.rotation = 0
+        try assertLockedCheckbox(result, checked: true, width: 260, centerX: 40)
+    }
+
+    func testLockRequiresUniqueCompleteMatchesAndDistinguishesAbsentFromEmptyOverrides() throws {
+        let data = try checkboxFixture(checked: true)
+        let document = try XCTUnwrap(PDFDocument(data: data))
+        let refs = [PageRef(memberDocId: UUID(), sourcePageIndex: 0)]
+        let values = PDFFormSupport.valueOverrides(in: document)
+        var mismatch = try XCTUnwrap(values.first)
+        mismatch.bounds.origin.x += 12
+        XCTAssertNoThrow(try PDFFormSupport.flattenedData(from: data, pageOrder: refs))
+        for invalid in [[], [mismatch], values + values] {
+            XCTAssertThrowsError(try PDFFormSupport.flattenedData(from: data, pageOrder: refs, valueOverrides: invalid))
+        }
+    }
+
+    func testAmbiguousFieldsStopMoveBeforeChangingPagesOrHistory() throws {
+        let file = FileWrapper(regularFileWithContents: try formFixture(pageCount: 2, fieldPage: 0))
+        file.preferredFilename = "Duplicated.pdf"
+        let doc = try WorkspaceDocument(testingFile: file, contentType: .pdf, filename: file.preferredFilename)
+        let model = WorkspaceViewModel(document: doc)
+        let undo = UndoManager()
+        model.undoManager = undo
+        let page = try XCTUnwrap(model.combinedPDF.page(at: 1))
+        let original = try XCTUnwrap(page.annotations.first(where: \.isPDFWidget))
+        let duplicate = try XCTUnwrap(original.copy() as? PDFAnnotation)
+        page.addAnnotation(duplicate)
+        let before = widgetValues(in: model.combinedPDF)
+        let bytes = doc.memberPDFData
+        let order = doc.workspace.pageOrder
+        let modified = doc.workspace.modifiedAt
+        XCTAssertThrowsError(try doc.snapshot(contentType: .pdf)) {
+            XCTAssertEqual($0 as? PDFFormSupport.FormError, .unmatchedAnswers)
+        }
+        model.resetFormFields()
+        XCTAssertEqual(widgetValues(in: model.combinedPDF), before)
+        XCTAssertFalse(model.movePage(order[0], toIndex: 2))
+        XCTAssertEqual(doc.workspace.pageOrder.map(\.id), order.map(\.id))
+        XCTAssertEqual(doc.memberPDFData, bytes)
+        XCTAssertEqual(doc.workspace.modifiedAt, modified)
+        XCTAssertTrue(model.combinedPDF.page(at: 1) === page)
+        XCTAssertEqual(widgetValues(in: model.combinedPDF), before)
+        XCTAssertFalse(undo.canUndo)
     }
 
     func testAcroFormPresenceIsStructuralAndUnreadableInputFailsClosed() throws {
@@ -654,6 +901,48 @@ final class StructuralCatalogPreservationTests: XCTestCase {
             + "\ntrailer<</Root 1 0 R/Size \(fieldID + 1)>>\n%%EOF").utf8)))
     }
 
+    private func assertLockedCheckbox(_ page: PDFPage, checked: Bool, width: Int = 200, centerX: Int = 100) throws {
+        XCTAssertFalse(page.annotations.contains(where: \.isPDFWidget))
+        let size = CGSize(width: width, height: 200)
+        XCTAssertEqual(page.bounds(for: .mediaBox).size, size)
+        let image = page.thumbnail(of: size, for: .mediaBox)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
+        var dark = 0
+        for column in (centerX - 16)..<(centerX + 16) {
+            for row in 84..<116 {
+                let color = try XCTUnwrap(rep.colorAt(x: column * rep.pixelsWide / width,
+                                                      y: row * rep.pixelsHigh / 200))
+                if color.alphaComponent > 0.5 && color.brightnessComponent < 0.5 { dark += 1 }
+            }
+        }
+        XCTAssertEqual(dark > 0, checked)
+        XCTAssertLessThan(dark, 600, "Do not paint the fixture's solid on-state under the checkmark")
+    }
+
+    private func checkboxFixture(checked: Bool) throws -> Data {
+        let value = checked ? "Consent" : "Off"
+        let raw = """
+        %PDF-1.4
+        1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[7 0 R]>>>>endobj
+        2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+        3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Annots[4 0 R]>>endobj
+        4 0 obj<</Type/Annot/Subtype/Widget/Parent 7 0 R/AS/\(value)
+        /AP<</N<</Off 5 0 R/Consent 6 0 R>>>>/F 4/Rect[80 80 120 120]/P 3 0 R>>endobj
+        5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 40 40]/Length 0>>stream
+
+        endstream
+        endobj
+        6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 40 40]/Length 15>>stream
+        0 0 40 40 re f
+        endstream
+        endobj
+        7 0 obj<</FT/Btn/T(Agree)/V/\(value)/Kids[4 0 R]>>endobj
+        trailer<</Root 1 0 R/Size 8>>
+        %%EOF
+        """
+        return try XCTUnwrap(QPDFService.repaired(Data(raw.utf8)))
+    }
+
     private func attachmentCatalogFixture(_ catalog: String) throws -> Data {
         let rootNames: String
         switch catalog {
@@ -687,9 +976,10 @@ final class StructuralCatalogPreservationTests: XCTestCase {
     }
 
     private func crossMemberModel(sourcePageCount: Int, sourceData: Data? = nil, targetData: Data? = nil,
-                                  includeSourceAttachment: Bool = true, sourceAttachmentName: String = "Source.txt") throws -> WorkspaceViewModel {
+                                  includeSourceAttachment: Bool = true, sourceAttachmentName: String = "Source.txt",
+                                  targetPageCount: Int = 3) throws -> WorkspaceViewModel {
         let document = WorkspaceDocument()
-        for (role, count) in [("Source", sourcePageCount), ("Target", 3)] {
+        for (role, count) in [("Source", sourcePageCount), ("Target", targetPageCount)] {
             let data = try PDFMetadataService.write(PDFDocumentMetadata(title: role),
                 to: (role == "Source" ? sourceData : targetData) ?? fixture(prefix: role, pageCount: count))
             var member = MemberDocument(displayName: role, sourcePDFRef: "\(role).pdf")

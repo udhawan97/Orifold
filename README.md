@@ -27,8 +27,8 @@ Document processing runs on your Mac. No Orifold account or subscription is requ
 
 > [!IMPORTANT]
 > **Open-source beta.** Keep your originals and reopen an exported copy before sharing
-> important paperwork. Form-answer saving remains under investigation, and moving the last
-> page of a source does not yet have verified attachment transfer. Read the [current limits](#current-limits).
+> important paperwork. Verify form answers in a second viewer. Moving a source’s last page
+> still has limits when attachments are present. Read the [current limits](#current-limits).
 
 ## Choose how to start
 
@@ -93,7 +93,7 @@ network access. It does not enforce a per-host network allowlist. [Read the priv
 - **Digital signatures.** Orifold labels legacy SHA-1 signatures as unsupported and leaves identity trust unavailable. Ask the signer for a fresh SHA-256 signature if you need to verify the document.
 
 - **Incoming attachments:** the preferred PDF import path removes existing embedded files during hardening; a compatibility fallback can retain them. Keep the original and extract needed files before import, then deliberately add them through **Inspector → Attachments**. Check the resulting inventory. Attachments added in Orifold survive normal save/export; **Sanitize for sharing** removes them.
-- **Forms** — Orifold checks edited text values when saving prefilled forms. Moving pages between source documents stops if either document contains a form. Reader Mode still needs further testing. Keep the original and verify each answer in a second viewer. [Form limits](https://udhawan97.github.io/Orifold/fill-sign/forms/#current-limits).
+- **Forms.** Current source builds check text fields and checkboxes when saving or exporting ordinary prefilled forms. If a field cannot be matched safely, the operation can stop. When combining two forms, Orifold may rename a later field (for example, `Agree (2)`) to keep the answers independent. Move pages within their original document when either source has a form. Complex forms and typing in Reader Mode still need testing. Keep the original and verify each answer in a second viewer. [Form limits](https://udhawan97.github.io/Orifold/fill-sign/forms/#current-limits).
 - **Page moves:** cross-document moves refuse affected sources with committed inline-text edits. A source’s final page also stays put when its attachment catalog is present or its absence cannot be verified. Other document-level catalog transfer remains unverified; keep originals and inspect the output. [Page-move boundaries](https://udhawan97.github.io/Orifold/import/organize-pages/#preserve-source-documents).
 - **Visual text replacement:** original text may remain searchable, copyable, extractable, or available to assistive technology. Use the separate beta **Redact** tool for supported permanent removal; unsupported boundaries are refused. [Redaction guide](https://udhawan97.github.io/Orifold/edit/redact/).
 - **Conversions and layout:** imported Office/text documents become PDFs. Reflow, DOCX, image output, and booklet layouts have format-specific limitations; inspect the result in the viewer or printer you will use.
