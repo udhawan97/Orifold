@@ -157,39 +157,240 @@ enum QPDFService {
         }
     }
 
-    /// A fresh PDFKit assembly keeps the widgets but drops the catalog's field list.
-    /// Reference the actual terminal annotations so other readers can find their answers.
-    static func indexingFormWidgets(in data: Data, count: Int) -> Data? {
-        withQPDF(data, description: "index-form-widgets") { qpdf in
-            guard !hasErrors(qpdf_check_pdf(qpdf)) else { return nil }
-            let root = qpdf_get_root(qpdf)
-            guard !hasKey(qpdf, root, "/AcroForm") else { return data }
-            let fields = qpdf_oh_new_array(qpdf)
-            let pageCount = qpdf_get_num_pages(qpdf)
-            guard pageCount > 0 else { return nil }
-            for index in 0..<pageCount {
-                let page = qpdf_get_page_n(qpdf, numericCast(index))
-                guard hasKey(qpdf, page, "/Annots") else { continue }
-                let annotations = qpdf_oh_get_key(qpdf, page, "/Annots")
-                guard qpdf_oh_is_array(qpdf, annotations) == QPDF_TRUE else { return nil }
-                for offset in 0..<qpdf_oh_get_array_n_items(qpdf, annotations) {
-                    let item = qpdf_oh_get_array_item(qpdf, annotations, offset)
-                    guard qpdf_oh_is_dictionary(qpdf, item) == QPDF_TRUE,
-                          qpdf_oh_is_name_and_equals(
-                            qpdf, qpdf_oh_get_key(qpdf, item, "/Subtype"), "/Widget"
-                          ) == QPDF_TRUE else { continue }
-                    guard qpdf_oh_is_indirect(qpdf, item) == QPDF_TRUE, hasKey(qpdf, item, "/T"),
-                          hasKey(qpdf, item, "/FT"), !hasKey(qpdf, item, "/Parent"),
-                          !hasKey(qpdf, item, "/Kids") else { return nil }
-                    qpdf_oh_append_item(qpdf, fields, item)
-                }
+    /// PDFKit can put different copies of a widget in /Annots and /Fields.
+    /// Index the actual page widgets once and reject repeated references.
+    private static func pageFormWidgets(_ pdf: qpdf_data) -> [String: [qpdf_oh]]? {
+        var widgets: [String: [qpdf_oh]] = [:]
+        var ids = Set<String>()
+        let count = qpdf_get_num_pages(pdf)
+        guard count > 0 else { return nil }
+        for index in 0..<count {
+            let page = qpdf_get_page_n(pdf, numericCast(index))
+            guard hasKey(pdf, page, "/Annots") else { continue }
+            let entries = qpdf_oh_get_key(pdf, page, "/Annots")
+            guard qpdf_oh_is_array(pdf, entries) == QPDF_TRUE else { return nil }
+            for offset in 0..<qpdf_oh_get_array_n_items(pdf, entries) {
+                let item = qpdf_oh_get_array_item(pdf, entries, offset)
+                guard qpdf_oh_is_dictionary(pdf, item) == QPDF_TRUE,
+                      qpdf_oh_is_name_and_equals(pdf, qpdf_oh_get_key(pdf, item, "/Subtype"), "/Widget") == QPDF_TRUE
+                else { continue }
+                let owner = hasKey(pdf, item, "/Parent") ? qpdf_oh_get_key(pdf, item, "/Parent") : item
+                guard let id = indirectIdentity(item, in: pdf), ids.insert(id).inserted,
+                      hasKey(pdf, owner, "/FT"), !hasKey(pdf, owner, "/Parent") else { return nil }
+                let title = qpdf_oh_get_key(pdf, owner, "/T")
+                guard qpdf_oh_is_string(pdf, title) == QPDF_TRUE else { return nil }
+                widgets[String(cString: qpdf_oh_get_utf8_value(pdf, title)), default: []].append(item)
             }
-            guard qpdf_oh_get_array_n_items(qpdf, fields) == count else { return nil }
-            let form = qpdf_oh_new_dictionary(qpdf)
-            replaceKey(qpdf, in: form, key: "/Fields", value: fields)
-            replaceKey(qpdf, in: root, key: "/AcroForm", value: form)
-            return write(qpdf) { _ in }
         }
+        return widgets
+    }
+
+    // PDFKit drops non-widget values and radio /Opt mappings before a later repair
+    // could see them. Check the canonical catalog before serializing the live copy.
+    static func canSerializeFormCatalog(in data: Data) -> Bool {
+        withQPDF(data, description: "form-catalog") { pdf in
+            let root = qpdf_get_root(pdf)
+            guard hasKey(pdf, root, "/AcroForm") else { return true }
+            let form = qpdf_oh_get_key(pdf, root, "/AcroForm")
+            guard hasKey(pdf, form, "/Fields") else { return true }
+            guard let widgets = pageFormWidgets(pdf) else { return false }
+            return catalogMatchesWidgets(form, widgets: widgets, in: pdf)
+        } ?? false
+    }
+
+    private static func catalogMatchesWidgets(_ form: qpdf_oh, widgets: [String: [qpdf_oh]],
+                                              in pdf: qpdf_data) -> Bool {
+        guard hasKey(pdf, form, "/Fields") else { return true }
+        let fields = qpdf_oh_get_key(pdf, form, "/Fields")
+        guard qpdf_oh_is_array(pdf, fields) == QPDF_TRUE else { return false }
+        for index in 0..<qpdf_oh_get_array_n_items(pdf, fields) {
+            let field = qpdf_oh_get_array_item(pdf, fields, index)
+            let title = qpdf_oh_get_key(pdf, field, "/T")
+            guard qpdf_oh_is_string(pdf, title) == QPDF_TRUE,
+                  let items = widgets[String(cString: qpdf_oh_get_utf8_value(pdf, title))] else { return false }
+            if hasKey(pdf, field, "/Kids") {
+                guard orderedChildren(field, widgets: items, in: pdf) != nil else { return false }
+                if hasKey(pdf, field, "/Opt"),
+                   qpdf_oh_is_name_and_equals(pdf, qpdf_oh_get_key(pdf, field, "/FT"), "/Btn") == QPDF_TRUE {
+                    return false
+                }
+            } else {
+                guard let id = indirectIdentity(field, in: pdf),
+                      qpdf_oh_is_name_and_equals(pdf, qpdf_oh_get_key(pdf, field, "/Subtype"), "/Widget") == QPDF_TRUE,
+                      items.contains(where: {
+                          indirectIdentity($0, in: pdf) == id || isWidgetCopy(field, of: $0, in: pdf)
+                      }) else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func isWidgetCopy(_ copy: qpdf_oh, of widget: qpdf_oh, in pdf: qpdf_data) -> Bool {
+        guard let appearance = indirectIdentity(qpdf_oh_get_key(pdf, copy, "/AP"), in: pdf),
+              indirectIdentity(qpdf_oh_get_key(pdf, widget, "/AP"), in: pdf) == appearance else { return false }
+        return ["/Rect", "/V"].allSatisfy { key in
+            let value = String(cString: qpdf_oh_unparse_resolved(pdf, qpdf_oh_get_key(pdf, copy, key)))
+            return String(cString: qpdf_oh_unparse_resolved(pdf, qpdf_oh_get_key(pdf, widget, key))) == value
+        }
+    }
+
+    private static func orderedChildren(_ owner: qpdf_oh, widgets: [qpdf_oh], in pdf: qpdf_data) -> [qpdf_oh]? {
+        let kids = qpdf_oh_get_key(pdf, owner, "/Kids")
+        guard qpdf_oh_is_array(pdf, kids) == QPDF_TRUE,
+              qpdf_oh_get_array_n_items(pdf, kids) == widgets.count,
+              let parent = indirectIdentity(owner, in: pdf) else { return nil }
+        var byID: [String: qpdf_oh] = [:]
+        var byAppearance: [String: [String]] = [:]
+        for widget in widgets {
+            guard let id = indirectIdentity(widget, in: pdf),
+                  indirectIdentity(qpdf_oh_get_key(pdf, widget, "/Parent"), in: pdf) == parent else { return nil }
+            byID[id] = widget
+            if let appearance = indirectIdentity(qpdf_oh_get_key(pdf, widget, "/AP"), in: pdf) {
+                byAppearance[appearance, default: []].append(id)
+            }
+        }
+        var ordered: [qpdf_oh] = []
+        for index in 0..<qpdf_oh_get_array_n_items(pdf, kids) {
+            let kid = qpdf_oh_get_array_item(pdf, kids, index)
+            guard let id = indirectIdentity(kid, in: pdf),
+                  indirectIdentity(qpdf_oh_get_key(pdf, kid, "/Parent"), in: pdf) == parent else { return nil }
+            if let item = byID.removeValue(forKey: id) {
+                ordered.append(item)
+                continue
+            }
+            // PDFKit can emit a second copy with the same indirect appearance and bounds.
+            guard let appearance = indirectIdentity(qpdf_oh_get_key(pdf, kid, "/AP"), in: pdf),
+                  let matches = byAppearance[appearance], matches.count == 1,
+                  let item = byID.removeValue(forKey: matches[0]),
+                  isWidgetCopy(kid, of: item, in: pdf) else { return nil }
+            ordered.append(item)
+        }
+        return ordered
+    }
+
+    private static func formOwner(_ widgets: [qpdf_oh], answers: [PDFFormValueOverride],
+                                  in pdf: qpdf_data) -> qpdf_oh? {
+        guard let first = widgets.first, widgets.count == answers.count else { return nil }
+        let owner: qpdf_oh
+        let children: [qpdf_oh]
+        if hasKey(pdf, first, "/Parent") {
+            owner = qpdf_oh_get_key(pdf, first, "/Parent")
+            guard let id = indirectIdentity(owner, in: pdf), widgets.allSatisfy({
+                hasKey(pdf, $0, "/Parent") && indirectIdentity(qpdf_oh_get_key(pdf, $0, "/Parent"), in: pdf) == id
+            }) else { return nil }
+            guard let ordered = orderedChildren(owner, widgets: widgets, in: pdf) else { return nil }
+            children = ordered
+        } else {
+            children = widgets
+            guard widgets.allSatisfy({ !hasKey(pdf, $0, "/Parent") && !hasKey(pdf, $0, "/Kids") }) else { return nil }
+            if widgets.count == 1 { return first }
+            // Duplicating a page can also split a mirrored text field into terminals.
+            let radio = answers.allSatisfy(\.isRadio)
+            let type = radio ? "/Btn" : "/Tx"
+            guard radio || answers.allSatisfy({
+                $0.stringValue == answers.first?.stringValue && $0.isProtected == answers.first?.isProtected
+            }), widgets.allSatisfy({
+                qpdf_oh_is_name_and_equals(pdf, qpdf_oh_get_key(pdf, $0, "/FT"), type) == QPDF_TRUE
+            }) else { return nil }
+            owner = qpdf_make_indirect_object(pdf, qpdf_oh_new_dictionary(pdf))
+            for key in ["/FT", "/T", "/Ff", "/V", "/DV", "/DA", "/MaxLen"] where hasKey(pdf, first, key) {
+                replaceKey(pdf, in: owner, key: key, value: qpdf_oh_get_key(pdf, first, key))
+            }
+            for widget in widgets {
+                replaceKey(pdf, in: widget, key: "/Parent", value: owner)
+                removeKey(pdf, from: widget, key: "/T")
+                removeKey(pdf, from: widget, key: "/V")
+            }
+        }
+        let actual = qpdf_oh_new_array(pdf)
+        for widget in children { qpdf_oh_append_item(pdf, actual, widget) }
+        replaceKey(pdf, in: owner, key: "/Kids", value: actual)
+        return owner
+    }
+
+    private static func radioState(_ widget: qpdf_oh, in pdf: qpdf_data) -> String? {
+        let appearance = qpdf_oh_get_key(pdf, widget, "/AP")
+        guard qpdf_oh_is_dictionary(pdf, appearance) == QPDF_TRUE else { return nil }
+        let normal = qpdf_oh_get_key(pdf, appearance, "/N")
+        guard qpdf_oh_is_dictionary(pdf, normal) == QPDF_TRUE, hasKey(pdf, normal, "/Off") else { return nil }
+        var state: String?
+        qpdf_oh_begin_dict_key_iter(pdf, normal)
+        while qpdf_oh_dict_more_keys(pdf) == QPDF_TRUE {
+            let key = String(cString: qpdf_oh_dict_next_key(pdf))
+            if key == "/Off" { continue }
+            guard state == nil else { return nil }
+            state = String(key.dropFirst())
+        }
+        return state
+    }
+
+    static func indexingFormWidgets(in data: Data, answers: [PDFFormValueOverride],
+                                    renaming names: [String: String] = [:]) -> Data? {
+        withQPDF(data, description: "index-form-widgets") { pdf in
+            let groups = Dictionary(grouping: answers, by: \.fieldName)
+            guard !hasErrors(qpdf_check_pdf(pdf)), let fieldsByName = pageFormWidgets(pdf),
+                  fieldsByName.count == groups.count else { return nil }
+            let root = qpdf_get_root(pdf)
+            let form = hasKey(pdf, root, "/AcroForm") ? qpdf_oh_get_key(pdf, root, "/AcroForm")
+                : qpdf_oh_new_dictionary(pdf)
+            guard qpdf_oh_is_dictionary(pdf, form) == QPDF_TRUE,
+                  catalogMatchesWidgets(form, widgets: fieldsByName, in: pdf) else { return nil }
+            let fields = qpdf_oh_new_array(pdf)
+            var seen = Set<String>()
+            for answer in answers {
+                guard let name = answer.fieldName else { return nil }
+                guard seen.insert(name).inserted else { continue }
+                guard let group = groups[name], let widgets = fieldsByName[name],
+                      let owner = formOwner(widgets, answers: group, in: pdf),
+                      repairSelection(group, owner: owner, widgets: widgets, in: pdf) else { return nil }
+                if let replacement = names[name] {
+                    guard fieldsByName[replacement] == nil else { return nil }
+                    replaceKey(pdf, in: owner, key: "/T", value: qpdf_oh_new_unicode_string(pdf, replacement))
+                }
+                qpdf_oh_append_item(pdf, fields, owner)
+            }
+            replaceKey(pdf, in: form, key: "/Fields", value: fields)
+            replaceKey(pdf, in: root, key: "/AcroForm", value: form)
+            return write(pdf) { _ in }
+        }
+    }
+
+    private static func repairSelection(_ group: [PDFFormValueOverride], owner: qpdf_oh,
+                                        widgets: [qpdf_oh], in pdf: qpdf_data) -> Bool {
+        guard let field = group.first else { return false }
+        if field.isRadio {
+            let selected = group.filter(\.buttonIsOn)
+            var states = Set(group.compactMap(\.onState))
+            guard group.allSatisfy(\.isRadio), selected.count <= 1, states.count == group.count else { return false }
+            // Some readers draw each child's /AS even when the parent /V is correct.
+            for widget in widgets {
+                guard let state = radioState(widget, in: pdf), states.remove(state) != nil else { return false }
+                let appearance = state == selected.first?.onState ? "/" + state : "/Off"
+                replaceKey(pdf, in: widget, key: "/AS", value: qpdf_oh_new_name(pdf, appearance))
+            }
+            let flags = hasKey(pdf, owner, "/Ff") ? qpdf_oh_get_int_value(pdf, qpdf_oh_get_key(pdf, owner, "/Ff")) : 0
+            replaceKey(pdf, in: owner, key: "/Ff", value: qpdf_oh_new_integer(pdf, flags | 32768))
+            let state = selected.first?.onState ?? "Off"
+            replaceKey(pdf, in: owner, key: "/V", value: qpdf_oh_new_name(pdf, "/" + state))
+        } else if let tokens = field.choiceValues {
+            guard group.allSatisfy({ $0.stringValue == field.stringValue && $0.choiceValues == tokens }) else {
+                return false
+            }
+            removeKey(pdf, from: owner, key: "/I")
+            // A cached choice appearance can show an internal code instead of its label.
+            for widget in widgets where field.choiceLabels != tokens { removeKey(pdf, from: widget, key: "/AP") }
+            if let token = field.stringValue, !token.isEmpty {
+                guard let index = tokens.firstIndex(of: token) else { return false }
+                let indices = qpdf_oh_new_array(pdf)
+                qpdf_oh_append_item(pdf, indices, qpdf_oh_new_integer(pdf, Int64(index)))
+                replaceKey(pdf, in: owner, key: "/I", value: indices)
+                replaceKey(pdf, in: owner, key: "/V", value: qpdf_oh_new_unicode_string(pdf, token))
+            } else {
+                // A missing /V makes PDFKit resurrect the old /DV when reopening.
+                replaceKey(pdf, in: owner, key: "/V", value: qpdf_oh_new_unicode_string(pdf, ""))
+            }
+        }
+        return true
     }
 
     /// Carries labels across a same-order PDFKit serialization without replacing its outline.

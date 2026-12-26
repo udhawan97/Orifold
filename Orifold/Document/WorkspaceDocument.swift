@@ -386,14 +386,15 @@ final class WorkspaceDocument: ReferenceFileDocument {
                                  formValueOverrides: [PDFFormValueOverride]? = nil,
                                  savedSnapshotID: UUID = UUID(),
                                  appliesOutlineOverride: Bool = true) throws -> Data {
-        let docs: [(MemberDocument, PDFDocument)] = try snapshot.workspace.documents.map { member in
+        var docs: [(MemberDocument, PDFDocument)] = try snapshot.workspace.documents.map { member in
             guard let data = snapshot.memberPDFData[member.id],
                   let pdf = PDFDocument(data: data) else {
                 throw PDFKitEngine.ExportAssemblyError.unreadableMember(member.displayName)
             }
+            guard QPDFService.canSerializeFormCatalog(in: data) else { throw PDFFormSupport.FormError.unmatchedAnswers }
             return (member, pdf)
         }
-        PDFFormSupport.separateMemberFields(docs)
+        try PDFFormSupport.separateMemberFields(&docs)
         var expected: [PDFFormValueOverride] = []
         if appliesOutlineOverride && !options.lockFormAnswers {
             var offset = 0

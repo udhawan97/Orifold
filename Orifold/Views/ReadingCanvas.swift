@@ -626,6 +626,9 @@ struct PDFViewRepresentable: NSViewRepresentable {
             coordinator.perform(actions)
             return true
         }
+        view.onFormKey = { [weak viewModel] widget, step in
+            viewModel?.activateFormWidget(widget, step: step)
+        }
         view.onTabKey = { [weak coordinator = context.coordinator] moveBackward in
             guard let viewModel = coordinator?.viewModel,
                   viewModel.hasFillableFormFields else {
@@ -971,6 +974,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
         @objc func handleClick(_ gesture: NSClickGestureRecognizer) {
             guard let pdfView else { return }
+            pdfView.keyboardWidget = nil
             let viewPoint = gesture.location(in: pdfView)
             if inlineEditor?.containsInteractivePoint(viewPoint) == true {
                 return
@@ -1532,12 +1536,25 @@ struct PDFViewRepresentable: NSViewRepresentable {
             }
             let destination = PDFDestination(page: page, at: CGPoint(x: target.bounds.midX, y: target.bounds.maxY))
             pdfView.go(to: destination)
-            if target.fieldType != PDFAnnotationWidgetSubtype.button.rawValue {
-                DispatchQueue.main.async { [weak pdfView] in
-                    self.focusTextFormField(target, page: page, pdfView: pdfView)
+            pdfView.keyboardWidget = nil
+            let center = CGPoint(x: target.bounds.midX, y: target.bounds.midY)
+            let hits = page.annotations.filter { $0.isVisibleFormField && $0.bounds.contains(center) }
+            if hits.count == 1, let widget = hits.first, widget.isPDFWidget, !widget.isReadOnly,
+               widget.bounds == target.bounds, widget.widgetFieldType.rawValue == target.fieldType,
+               let window = pdfView.window, window.makeFirstResponder(pdfView) {
+                pdfView.keyboardWidget = widget
+                if widget.widgetFieldType == .text {
+                    DispatchQueue.main.async { [weak self, weak pdfView, weak window] in
+                        guard let self, let pdfView, let window, pdfView.window === window,
+                              !window.isVisible || window.isKeyWindow, window.firstResponder === pdfView,
+                              pdfView.keyboardWidget === widget, widget.page === page,
+                              !widget.isReadOnly, widget.isVisibleFormField, widget.bounds == target.bounds,
+                              pdfView.document === self.viewModel.combinedPDF,
+                              pdfView.document?.page(at: target.pageIndex) === page else { return }
+                        self.focusTextFormField(target, page: page, pdfView: pdfView)
+                        pdfView.routeFormEditorTab()
+                    }
                 }
-            } else {
-                pdfView.window?.makeFirstResponder(pdfView)
             }
             refreshDecorationOverlays()
             refreshSignatureOverlay()
@@ -1595,10 +1612,9 @@ struct PDFViewRepresentable: NSViewRepresentable {
             let viewPoint = pdfView.convert(pagePoint, from: page)
             guard pdfView.bounds.contains(viewPoint) else { return }
             let windowPoint = pdfView.convert(viewPoint, to: nil)
-            let hitView = pdfView.hitTest(viewPoint) ?? pdfView
-            if hitView !== pdfView, hitView.acceptsFirstResponder {
-                window.makeFirstResponder(hitView)
-            }
+            guard let content = pdfView.documentView,
+                  let hitView = pdfView.hitTest(pdfView.convert(viewPoint, to: pdfView.superview)),
+                  hitView.isDescendant(of: content) else { return }
             let timestamp = ProcessInfo.processInfo.systemUptime
             guard let mouseDown = NSEvent.mouseEvent(
                 with: .leftMouseDown,
@@ -1622,8 +1638,18 @@ struct PDFViewRepresentable: NSViewRepresentable {
                 clickCount: 1,
                 pressure: 0
             ) else { return }
+            // PDFKit tracks the press synchronously. Sending mouseUp after mouseDown
+            // returns can block the main thread until the user's next click.
+            window.postEvent(mouseUp, atStart: true)
             hitView.mouseDown(with: mouseDown)
-            hitView.mouseUp(with: mouseUp)
+            // AppKit rounds posted timestamps to nanoseconds.
+            if let next = window.nextEvent(matching: .leftMouseUp, until: .distantPast,
+                                           inMode: .default, dequeue: false),
+               next.windowNumber == mouseUp.windowNumber, next.eventNumber == mouseUp.eventNumber,
+               abs(next.timestamp - mouseUp.timestamp) < 2e-9 {
+                _ = window.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+                hitView.mouseUp(with: mouseUp)
+            }
             if window.firstResponder == nil || window.firstResponder === window {
                 window.makeFirstResponder(pdfView)
             }
@@ -1843,6 +1869,14 @@ struct PDFViewRepresentable: NSViewRepresentable {
 final class OrifoldPDFView: PDFView {
     var onDeleteKey: (() -> Void)?
     var onTabKey: ((Bool) -> Bool)?
+    weak var keyboardWidget: PDFAnnotation? {
+        didSet {
+            if let editorTabMonitor { NSEvent.removeMonitor(editorTabMonitor) }
+            editorTabMonitor = nil
+        }
+    }
+    private var editorTabMonitor: Any?
+    var onFormKey: ((PDFAnnotation, Int) -> Void)?
     /// Returns true if it consumed the key (an object was selected and got deselected), matching
     /// the onTabKey convention — lets Escape keep falling through to the default responder chain
     /// when there's nothing for it to do here.
@@ -1853,6 +1887,27 @@ final class OrifoldPDFView: PDFView {
     private var comfortSettings = DocumentComfortSettings.default
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        keyboardWidget = nil
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    // PDFKit's text editor consumes Tab before it reaches the PDFView.
+    func routeFormEditorTab() {
+        guard let editor = window?.firstResponder as? NSTextView, editor.isDescendant(of: self),
+              let widget = keyboardWidget else { return }
+        editorTabMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak editor] event in
+            guard event.keyCode == 48, event.modifierFlags.isDisjoint(with: [.command, .option, .control]),
+                  let self, let editor, let window = self.window, event.window === window,
+                  window.firstResponder === editor, !editor.hasMarkedText(), editor.isDescendant(of: self),
+                  self.keyboardWidget === widget, let page = widget.page, let document = self.document,
+                  document.index(for: page) != NSNotFound,
+                  window.makeFirstResponder(self), self.onTabKey?(event.modifierFlags.contains(.shift)) == true
+            else { return event }
+            return nil
+        }
+    }
 
     func applyDocumentComfortSettings(_ settings: DocumentComfortSettings) {
         let clampedSettings = settings.clamped
@@ -1882,13 +1937,24 @@ final class OrifoldPDFView: PDFView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if let widget = keyboardWidget, window?.firstResponder === self,
+           event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) {
+            if widget.isSelectionButton, event.keyCode == 49 {
+                if !event.isARepeat { onFormKey?(widget, 0) }
+                return
+            }
+            if widget.singleChoiceValues != nil, event.keyCode == 125 || event.keyCode == 126 {
+                onFormKey?(widget, event.keyCode == 125 ? 1 : -1)
+                return
+            }
+        }
         // Delete (51) or Forward Delete (117)
         if event.keyCode == 51 || event.keyCode == 117, let block = onDeleteKey {
             block()
         } else if event.keyCode == 53, onEscapeKey?() == true {
             // Escape (53) deselecting an object
             return
-        } else if event.keyCode == 48,
+        } else if event.keyCode == 48, event.modifierFlags.isDisjoint(with: [.command, .option, .control]),
                   onTabKey?(event.modifierFlags.contains(.shift)) == true {
             return
         } else {
@@ -2197,16 +2263,18 @@ final class PageDecorationOverlayView: NSView {
     }
 
     private func drawFormHighlights(on page: PDFPage, pageRef: PageRef, viewModel: WorkspaceViewModel) {
-        guard viewModel.highlightFormFields else { return }
+        guard viewModel.highlightFormFields || viewModel.selectedFormFieldIndex != nil else { return }
         let selectedID = viewModel.selectedFormFieldIndex.flatMap { index in
             viewModel.formSummary.fields.indices.contains(index) ? viewModel.formSummary.fields[index].id : nil
         }
-        for (annotationIndex, annotation) in page.annotations.enumerated() where annotation.isPDFWidget {
+        for (annotationIndex, annotation) in page.annotations.enumerated()
+            where annotation.isPDFWidget && annotation.isVisibleFormField {
             guard let rect = pageRectToOverlayRect(annotation.bounds)?.standardized,
                   rect.width > 2,
                   rect.height > 2 else { continue }
-            let id = "\(pageRef.id.uuidString)-\(annotation.fieldName ?? "\(annotationIndex)")"
+            let id = "\(pageRef.id.uuidString)-\(annotationIndex)"
             let isSelected = id == selectedID
+            guard viewModel.highlightFormFields || isSelected else { continue }
             NSColor.dsAccentSoftNS.withAlphaComponent(isSelected ? 0.40 : 0.24).setFill()
             NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
             if isSelected {

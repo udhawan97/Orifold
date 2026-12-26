@@ -1,4 +1,5 @@
 import AppKit
+import CQPDF
 import CoreText
 import PDFKit
 import XCTest
@@ -617,6 +618,205 @@ final class StructuralCatalogPreservationTests: XCTestCase {
         XCTAssertEqual(PDFFormSupport.supportedAnswers(in: detached).first?.stringValue, "Initial answer")
         undo.redo()
         XCTAssertEqual(try XCTUnwrap(PDFFormSupport.supportedAnswers(in: vm.combinedPDF).first).stringValue ?? "", "")
+    }
+
+    func testGroupedFormAcrossTwoMembersPreservesChoicesRadiosAndHistory() throws {
+        let source = try groupedForm()
+        let model = try crossMemberModel(sourcePageCount: 2, sourceData: source, targetData: source,
+                                         includeSourceAttachment: false, targetPageCount: 2)
+        let undo = try XCTUnwrap(retainedUndo)
+        let page = try XCTUnwrap(model.combinedPDF.page(at: 1))
+        let choice = try XCTUnwrap(page.annotations.first { $0.widgetFieldType == .choice })
+        let radio = try XCTUnwrap(model.combinedPDF.page(at: 2)?.annotations.first { $0.widgetFieldType == .button })
+        func verify(_ cities: [String], _ buttons: [Bool]) throws {
+            let snapshot = try model.document.snapshot(contentType: .pdf)
+            let saved = try model.document.savedFileWrapper(from: snapshot)
+            for bytes in [try XCTUnwrap(saved.regularFileContents), try model.dataForPDFExport()] {
+                XCTAssertEqual(QPDFService.hasAcroForm(bytes), true)
+                XCTAssertTrue(QPDFService.formFieldsReferencePageAnnotations(bytes))
+                let result = try XCTUnwrap(PDFDocument(data: bytes))
+                let fields = (0..<result.pageCount).flatMap { result.page(at: $0)?.annotations ?? [] }
+                let combos = fields.filter { $0.fieldName?.hasPrefix("City") == true }
+                XCTAssertEqual(combos.map { $0.widgetStringValue ?? "" }, cities)
+                let radios = fields.filter { $0.isSelectionButton && $0.widgetControlType == .radioButtonControl }
+                XCTAssertEqual(radios.map(\.fieldName), ["Plan", "Plan", "Plan (2)", "Plan (2)"])
+                XCTAssertEqual(radios.map { $0.buttonWidgetState == .onState }, buttons)
+                XCTAssertEqual(radioAppearances(in: bytes), buttons)
+                XCTAssertEqual(fields.filter { $0.isReadOnly }.compactMap(\.widgetStringValue), ["Fixed", "Fixed"])
+            }
+        }
+        try verify(["Paris", "Paris"], [true, false, true, false])
+        model.activateFormWidget(radio, step: 0)
+        model.activateFormWidget(choice, step: 1)
+        try verify(["Osaka", "Paris"], [false, true, true, false])
+        let options = WorkspaceExportOptions(lockFormAnswers: true)
+        let payload = try model.bakedExportPayload(options: options)
+        let clean = QPDFService.withQPDF(payload.baked.bytes, description: "locked form") { qpdf in
+            qpdf_check_pdf(qpdf) == QPDF_SUCCESS && qpdf_more_warnings(qpdf) == QPDF_FALSE
+        }
+        XCTAssertEqual(clean, true)
+        let locked = try WorkspaceViewModel.finishedExportData(payload, options: options)
+        let text = PDFTextAnalysisEngine.readingOrderText(data: locked, pageIndex: 0)
+        XCTAssertEqual(text.components(separatedBy: "Osaka").count, 2)
+        XCTAssertFalse(text.contains("x2") || text.contains("Paris") || text.contains("Invisible"))
+        model.resetFormFields()
+        try verify(["", ""], [false, false, false, false])
+        undo.undo()
+        try verify(["Osaka", "Paris"], [false, true, true, false])
+        undo.redo()
+        try verify(["", ""], [false, false, false, false])
+    }
+
+    func testReopeningAndSavingAgainRetainsTheSecondRadioOnTheCanvas() throws {
+        let store = WorkspaceFingerprintStore(directory: try directory())
+        let original = FileWrapper(regularFileWithContents: try groupedForm())
+        let doc = try WorkspaceDocument(testingFile: original, contentType: .pdf, fingerprintStore: store)
+        let model = WorkspaceViewModel(document: doc)
+        let radio = try XCTUnwrap(model.combinedPDF.page(at: 2)?.annotations.first { $0.isSelectionButton })
+        radio.buttonWidgetState = .onState
+        let saved = try doc.savedFileWrapper(from: doc.snapshot(contentType: .pdf))
+        let reopened = try WorkspaceDocument(testingFile: saved, contentType: .pdf, fingerprintStore: store)
+        let restored = WorkspaceViewModel(document: reopened)
+        for _ in 0..<2 {
+            let radios = PDFFormSupport.valueOverrides(in: restored.combinedPDF).filter(\.isRadio)
+            XCTAssertEqual(radios.map(\.buttonIsOn), [false, true])
+            let next = try reopened.savedFileWrapper(from: reopened.snapshot(contentType: .pdf))
+            XCTAssertEqual(radioAppearances(in: try XCTUnwrap(next.regularFileContents)), [false, true])
+        }
+    }
+
+    func testUnverifiableRadioGroupIsRejectedBeforeWriting() throws {
+        let source = try groupedForm()
+        let pdf = try XCTUnwrap(PDFDocument(data: source))
+        var fields = PDFFormSupport.valueOverrides(in: pdf)
+        let second = try XCTUnwrap(fields.lastIndex(where: \.isRadio))
+        fields[second].buttonIsOn = true
+        XCTAssertNil(QPDFService.indexingFormWidgets(in: source, answers: fields))
+        fields[second].buttonIsOn = false
+        fields[second].onState = "Missing"
+        XCTAssertNil(QPDFService.indexingFormWidgets(in: source, answers: fields))
+        XCTAssertEqual(radioAppearances(in: source), [true, false])
+    }
+
+    private func radioAppearances(in data: Data) -> [Bool]? {
+        QPDFService.withQPDF(data, description: "radio appearances") { pdf in
+            var states = [Bool]()
+            for index in 0..<qpdf_get_num_pages(pdf) {
+                let page = qpdf_get_page_n(pdf, numericCast(index))
+                let annotations = qpdf_oh_get_key(pdf, page, "/Annots")
+                for offset in 0..<qpdf_oh_get_array_n_items(pdf, annotations) {
+                    let widget = qpdf_oh_get_array_item(pdf, annotations, offset)
+                    guard QPDFService.hasKey(pdf, widget, "/Parent") else { continue }
+                    let state = qpdf_oh_get_key(pdf, widget, "/AS")
+                    let choice = index.isMultiple(of: 2) ? "/A" : "/B"
+                    states.append(qpdf_oh_is_name_and_equals(pdf, state, choice) == QPDF_TRUE)
+                }
+            }
+            return states
+        }
+    }
+
+    func testUnsafeFormCatalogDoesNotLoseFieldsOnSaveOrExport() throws {
+        let catalogOnly = try groupedForm {
+            $0.replacingOccurrences(of: "/Fields[", with: "/Fields[13 0 R ")
+                .replacingOccurrences(of: "trailer", with: "13 0 obj<</T(Extra)/FT/Tx/V(Hold)>>endobj\ntrailer")
+                .replacingOccurrences(of: "/Size 13", with: "/Size 14")
+        }
+        let duplicate = try groupedForm {
+            $0.replacingOccurrences(of: "/Kids[4 0 R 8 0 R]", with: "/Kids[4 0 R 4 0 R]")
+        }
+        let indexedOptions = try groupedForm {
+            $0.replacingOccurrences(of: "/Kids[4 0 R 8 0 R]", with: "/Kids[8 0 R 4 0 R]/Opt[(Silver)(Gold)]")
+        }
+        let detached = try groupedForm {
+            $0.replacingOccurrences(of: "/Fields[", with: "/Fields[13 0 R ")
+                .replacingOccurrences(of: "trailer", with: """
+                13 0 obj<</Type/Annot/Subtype/Widget/T(City)/FT/Ch/V(x2)/Rect[40 100 180 140]>>endobj
+                trailer
+                """).replacingOccurrences(of: "/Size 13", with: "/Size 14")
+        }
+        for bytes in [catalogOnly, duplicate, indexedOptions, detached] {
+            let file = FileWrapper(regularFileWithContents: bytes)
+            let doc = try WorkspaceDocument(testingFile: file, contentType: .pdf,
+                                            fingerprintStore: WorkspaceFingerprintStore(directory: try directory()))
+            let model = WorkspaceViewModel(document: doc)
+            let expected = PDFFormSupport.valueOverrides(in: model.combinedPDF)
+            XCTAssertNil(QPDFService.indexingFormWidgets(in: bytes, answers: expected))
+            XCTAssertThrowsError(try doc.snapshot(contentType: .pdf))
+            XCTAssertThrowsError(try model.dataForPDFExport())
+            XCTAssertEqual(file.regularFileContents, bytes)
+        }
+    }
+
+    func testReindexingPreservesReversedRadioKids() throws {
+        let source = try groupedForm {
+            $0.replacingOccurrences(of: "/Kids[4 0 R 8 0 R]", with: "/Kids[8 0 R 4 0 R]")
+        }
+        let fields = PDFFormSupport.valueOverrides(in: try XCTUnwrap(PDFDocument(data: source)))
+        let result = try XCTUnwrap(QPDFService.indexingFormWidgets(in: source, answers: fields))
+        let firstIsB = QPDFService.withQPDF(result, description: "first radio child") { pdf in
+            let form = qpdf_oh_get_key(pdf, qpdf_get_root(pdf), "/AcroForm")
+            let group = qpdf_oh_get_array_item(pdf, qpdf_oh_get_key(pdf, form, "/Fields"), 0)
+            let kid = qpdf_oh_get_array_item(pdf, qpdf_oh_get_key(pdf, group, "/Kids"), 0)
+            let appearance = qpdf_oh_get_key(pdf, kid, "/AP")
+            return QPDFService.hasKey(pdf, qpdf_oh_get_key(pdf, appearance, "/N"), "/B")
+        }
+        XCTAssertEqual(firstIsB, true)
+    }
+
+    func testPushButtonDoesNotDisableRepairOfOtherFields() throws {
+        let source = try groupedForm {
+            $0.replacingOccurrences(of: "/FT/Ch/T(Hidden)/Ff 131072/Opt[(Invisible)]/V(Invisible)",
+                                    with: "/FT/Btn/T(Push)/Ff 65536")
+        }
+        let doc = try WorkspaceDocument(testingFile: FileWrapper(regularFileWithContents: source), contentType: .pdf,
+                                        fingerprintStore: WorkspaceFingerprintStore(directory: try directory()))
+        let model = WorkspaceViewModel(document: doc)
+        let choice = try XCTUnwrap(model.combinedPDF.page(at: 1)?.annotations.first { $0.widgetFieldType == .choice })
+        model.activateFormWidget(choice, step: 1)
+        let radio = try XCTUnwrap(model.combinedPDF.page(at: 2)?.annotations.first { $0.isSelectionButton })
+        model.activateFormWidget(radio, step: 0)
+        let saved = try doc.savedFileWrapper(from: doc.snapshot(contentType: .pdf))
+        for bytes in [try XCTUnwrap(saved.regularFileContents), try model.dataForPDFExport()] {
+            XCTAssertEqual(radioAppearances(in: bytes), [false, true])
+            let reopened = try XCTUnwrap(PDFDocument(data: bytes))
+            let page = try XCTUnwrap(reopened.page(at: 0))
+            XCTAssertTrue(page.annotations.contains { $0.fieldName == "Push" })
+            let city = try XCTUnwrap(page.annotations.first { $0.fieldName == "City" })
+            XCTAssertEqual(city.formAnswer, "x2")
+            XCTAssertEqual(PDFFormSupport.displayValue(for: city), "Osaka")
+        }
+    }
+
+    private func groupedForm(_ transform: (String) -> String = { $0 }) throws -> Data {
+        let raw = """
+        %PDF-1.4
+        1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[7 0 R 9 0 R 10 0 R 12 0 R]>>>>endobj
+        2 0 obj<</Type/Pages/Kids[3 0 R 11 0 R]/Count 2>>endobj
+        3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/Annots[4 0 R 9 0 R 10 0 R 12 0 R]>>endobj
+        4 0 obj<</Type/Annot/Subtype/Widget/Parent 7 0 R/AS/A/AP<</N<</Off 5 0 R/A 6 0 R>>>>/F 4
+        /Rect[40 200 80 240]/P 3 0 R>>endobj
+        5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 40 40]/Length 0>>stream
+
+        endstream
+        endobj
+        6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 40 40]/Length 15>>stream
+        0 0 40 40 re f
+        endstream
+        endobj
+        7 0 obj<</FT/Btn/Ff 32768/T(Plan)/V/A/Kids[4 0 R 8 0 R]>>endobj
+        8 0 obj<</Type/Annot/Subtype/Widget/Parent 7 0 R/AS/Off/AP<</N<</Off 5 0 R/B 6 0 R>>>>/F 4
+        /Rect[120 200 160 240]/P 11 0 R>>endobj
+        9 0 obj<</Type/Annot/Subtype/Widget/FT/Ch/T(City)/Ff 131072/Opt[[(x1)(Paris)][(x2)(Osaka)]]
+        /V(x1)/I[0]/F 4/Rect[40 100 180 140]/P 3 0 R>>endobj
+        10 0 obj<</Type/Annot/Subtype/Widget/FT/Tx/T(Notes)/Ff 1/V(Fixed)/Rect[40 300 260 340]/P 3 0 R>>endobj
+        11 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/Annots[8 0 R]>>endobj
+        12 0 obj<</Type/Annot/Subtype/Widget/FT/Ch/T(Hidden)/Ff 131072/Opt[(Invisible)]/V(Invisible)
+        /F 2/Rect[40 20 180 60]/P 3 0 R>>endobj
+        trailer<</Root 1 0 R/Size 13>>
+        %%EOF
+        """
+        return try XCTUnwrap(QPDFService.repaired(Data(transform(raw).utf8)))
     }
 
     func testCheckboxAnswersSurviveSaveExportOCRAndResetHistory() throws {

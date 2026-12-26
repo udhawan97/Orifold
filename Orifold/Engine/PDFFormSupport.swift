@@ -34,9 +34,16 @@ struct PDFFormValueOverride: Equatable, Sendable {
     var buttonType: PDFWidgetControlType?
     var onState: String?
     var buttonIsOn: Bool
+    var choiceLabels: [String]?
+    var choiceValues: [String]?
+    var isProtected: Bool
+
+    var isRadio: Bool { buttonType == .radioButtonControl }
+    var isChoice: Bool { fieldType == PDFAnnotationWidgetSubtype.choice.rawValue }
 
     var isSupportedAnswer: Bool {
         fieldType == PDFAnnotationWidgetSubtype.text.rawValue || buttonType == .checkBoxControl
+            || isRadio || choiceValues != nil
     }
 }
 
@@ -58,20 +65,25 @@ enum PDFFormSupport {
         }
     }
 
-    static func scan(documents: [(MemberDocument, PDFDocument)], pageOrder: [PageRef]) -> PDFFormSummary {
+    static func scan(documents: [(MemberDocument, PDFDocument)], pageOrder: [PageRef],
+                     memberData: [UUID: Data] = [:]) -> PDFFormSummary {
         var fields: [PDFFormField] = []
         var hasUnsupportedDynamicFeatures = false
         for (member, pdf) in documents {
-            hasUnsupportedDynamicFeatures = hasUnsupportedDynamicFeatures || containsUnsupportedDynamicFeatures(in: pdf)
+            // Serializing a member to scan for scripts can clear a live radio selection.
+            if !hasUnsupportedDynamicFeatures, let data = memberData[member.id] {
+                hasUnsupportedDynamicFeatures = containsUnsupportedDynamicFeatures(in: data)
+            }
             for pageIndex in 0..<pdf.pageCount {
                 guard member.pageRefs.indices.contains(pageIndex),
                       let page = pdf.page(at: pageIndex),
                       let pageRef = pageOrder.first(where: { $0.id == member.pageRefs[pageIndex] }) else {
                     continue
                 }
-                for (annotationIndex, annotation) in page.annotations.enumerated() where annotation.isPDFWidget {
+                for (annotationIndex, annotation) in page.annotations.enumerated()
+                    where annotation.isPDFWidget && annotation.isVisibleFormField {
                     fields.append(PDFFormField(
-                        id: "\(pageRef.id.uuidString)-\(annotation.fieldName ?? "\(annotationIndex)")",
+                        id: "\(pageRef.id.uuidString)-\(annotationIndex)",
                         pageRefID: pageRef.id,
                         fieldName: annotation.fieldName ?? "Field \(fields.count + 1)",
                         fieldType: annotation.widgetFieldType.rawValue,
@@ -102,10 +114,13 @@ enum PDFFormSupport {
                     fieldName: annotation.fieldName,
                     fieldType: annotation.widgetFieldType.rawValue,
                     bounds: annotation.bounds,
-                    stringValue: annotation.widgetStringValue,
+                    stringValue: annotation.formAnswer,
                     buttonType: annotation.widgetFieldType == .button ? annotation.widgetControlType : nil,
                     onState: annotation.widgetFieldType == .button ? annotation.buttonWidgetStateString : nil,
-                    buttonIsOn: annotation.buttonWidgetState == .onState
+                    buttonIsOn: annotation.buttonWidgetState == .onState,
+                    choiceLabels: annotation.widgetFieldType == .choice ? annotation.choices : nil,
+                    choiceValues: annotation.singleChoiceValues,
+                    isProtected: annotation.isReadOnly || !annotation.isVisibleFormField
                 )
             }
             exportPageIndex += 1
@@ -119,33 +134,49 @@ enum PDFFormSupport {
 
     /// PDFKit links equal field names as soon as pages share a document. Preserve
     /// intentional groups within a member and reserve names already used by the user.
-    static func separateMemberFields(_ documents: [(MemberDocument, PDFDocument)]) {
+    static func separateMemberFields(_ documents: inout [(MemberDocument, PDFDocument)]) throws {
         guard documents.count > 1 else { return }
-        let groups = documents.map { _, pdf in
-            (0..<pdf.pageCount).compactMap { pdf.page(at: $0) }
-                .flatMap { BakeStamp.userAnnotations(on: $0) }.filter(\.isPDFWidget)
-        }
+        let groups = documents.map { valueOverrides(in: $0.1) }
         var reserved = Set(groups.joined().compactMap(\.fieldName))
         var seen = Set<String>()
-        for widgets in groups {
+        var replacements = documents
+        for (index, widgets) in groups.enumerated() {
+            var names: [String: String] = [:]
             for (name, fields) in Dictionary(grouping: widgets, by: \.fieldName) {
                 guard let name, !name.isEmpty, !seen.insert(name).inserted,
-                      fields.allSatisfy(\.isSupportedFormAnswer) else { continue }
+                      fields.allSatisfy(\.isSupportedAnswer) else { continue }
                 var suffix = 2
                 while !reserved.insert("\(name) (\(suffix))").inserted { suffix += 1 }
-                for widget in fields { widget.fieldName = "\(name) (\(suffix))" }
+                names[name] = "\(name) (\(suffix))"
             }
+            guard !names.isEmpty else { continue }
+            // Changing a live annotation's name leaves PDFKit's field registry stale.
+            let original = documents[index].1
+            guard let data = serializedMemberData(from: original),
+                  let renamed = QPDFService.indexingFormWidgets(in: data, answers: widgets, renaming: names),
+                  let updated = PDFDocument(data: renamed), updated.pageCount == original.pageCount
+            else { throw FormError.unmatchedAnswers }
+            let expected = widgets.map { field in
+                var result = field
+                if let name = field.fieldName { result.fieldName = names[name] ?? name }
+                return result
+            }
+            guard try !applyAnswers(expected, to: updated, includingOtherWidgets: true) else {
+                throw FormError.unmatchedAnswers
+            }
+            replacements[index].1 = updated
         }
+        documents = replacements
     }
 
     static func verifiedEditableData(_ data: Data, expected: [PDFFormValueOverride]) throws -> Data {
         let answers = expected.filter(\.isSupportedAnswer)
         guard !answers.isEmpty else { return data }
         var result = data
-        // Never synthesize a hierarchy for repeated names, signatures or group controls.
-        if answers.count == expected.count,
-           Set(answers.compactMap(\.fieldName).filter { !$0.isEmpty }).count == answers.count {
-            guard let indexed = QPDFService.indexingFormWidgets(in: data, count: answers.count) else {
+        // Reuse actual field owners. PDFKit can leave only a subset of them in /Fields.
+        if answers.contains(where: { $0.isChoice || $0.isRadio })
+            || (answers.count == expected.count && answers.allSatisfy({ $0.fieldName?.isEmpty == false })) {
+            guard let indexed = QPDFService.indexingFormWidgets(in: data, answers: expected) else {
                 throw FormError.unmatchedAnswers
             }
             result = indexed
@@ -160,29 +191,31 @@ enum PDFFormSupport {
     /// original AcroForm value even though the live widget reports the edit.
     /// Repair only mismatches, on a private document that owns its pages.
     static func serializedMemberData(from member: PDFDocument) -> Data? {
-        let answers = supportedAnswers(in: member)
-        guard let data = PDFSerializer.data(from: member) else { return nil }
+        let fields = valueOverrides(in: member)
+        let answers = fields.filter(\.isSupportedAnswer)
+        let serialized = PDFSerializer.data(from: member)
+        // PDFKit can reset a later radio widget on the shared canvas during the write.
+        if answers.contains(where: \.isRadio), (try? applyAnswers(answers, to: member)) == nil { return nil }
+        guard let data = serialized else { return nil }
         guard !answers.isEmpty else { return data }
         guard let copy = PDFDocument(data: data), copy.pageCount == member.pageCount,
               let changed = try? applyAnswers(answers, to: copy) else { return nil }
-        guard changed else { return data }
-        guard let repaired = PDFSerializer.data(from: copy),
-              let reopened = PDFDocument(data: repaired), reopened.pageCount == member.pageCount,
-              (try? applyAnswers(answers, to: reopened)) == false else { return nil }
-        return repaired
+        guard let result = changed ? PDFSerializer.data(from: copy) : data else { return nil }
+        if !changed && !answers.contains(where: { $0.isRadio || $0.isChoice }) { return data }
+        return try? verifiedEditableData(result, expected: fields)
     }
 
     @discardableResult
     static func applyAnswers(_ answers: [PDFFormValueOverride], to copy: PDFDocument,
                              includingOtherWidgets: Bool = false) throws -> Bool {
         let changes = try answerChanges(answers, in: copy, scope: includingOtherWidgets ? .all : .supported)
-        for (field, widget) in changes { apply(field, to: widget) }
+        apply(changes)
         return !changes.isEmpty
     }
 
-    enum AnswerScope { case supported, all, reset }
+    enum AnswerScope { case supported, all, edit }
 
-    /// Validate the entire change before writing. Only Reset addresses a subset of fields.
+    /// Validate the entire change before writing. Only editing addresses a subset of fields.
     /// PDFKit can reorder annotations, so a positional fallback can disclose another answer.
     static func answerChanges(_ answers: [PDFFormValueOverride], in copy: PDFDocument,
                               scope: AnswerScope) throws -> [(PDFFormValueOverride, PDFAnnotation)] {
@@ -195,7 +228,7 @@ enum PDFFormSupport {
                 $0.isPDFWidget && (scope != .supported || $0.isSupportedFormAnswer)
             }
             let fields = byPage[index] ?? []
-            guard scope == .reset || widgets.count == fields.count else { throw FormError.unmatchedAnswers }
+            guard scope == .edit || widgets.count == fields.count else { throw FormError.unmatchedAnswers }
             let byName = Dictionary(grouping: widgets, by: \.fieldName)
             var matched = Set<ObjectIdentifier>()
             for field in fields {
@@ -204,7 +237,7 @@ enum PDFFormSupport {
                       matched.insert(ObjectIdentifier(widget)).inserted else { throw FormError.unmatchedAnswers }
                 let differs = field.buttonType != nil
                     ? (widget.buttonWidgetState == .onState) != field.buttonIsOn
-                    : (widget.widgetStringValue ?? "") != (field.stringValue ?? "")
+                    : (widget.formAnswer ?? "") != (field.stringValue ?? "")
                 if differs { changes.append((field, widget)) }
             }
         }
@@ -238,9 +271,11 @@ enum PDFFormSupport {
             let mediaBox = page.bounds(for: .mediaBox)
             context.beginPDFPage(pageInfo(mediaBox: mediaBox))
             let widgets = BakeStamp.userAnnotations(on: page).filter(\.isPDFWidget)
-            // The checkmark below replaces the original appearance, which may still show a prefill.
-            for widget in widgets where widget.widgetFieldType == .button
-                && widget.widgetControlType == .checkBoxControl {
+            // Never paint a stored prefill underneath the current selection.
+            let selections = widgets.filter { $0.isSelectionButton || $0.singleChoiceValues != nil }
+            let visible = selections.filter(\.isVisibleFormField)
+            for widget in widgets where !widget.isVisibleFormField || widget.isSelectionButton
+                || widget.singleChoiceValues != nil {
                 page.removeAnnotation(widget)
             }
             // PDFKit paints text widgets along with the page. Resolve the answer
@@ -254,7 +289,7 @@ enum PDFFormSupport {
             if rotation != 0 { page.rotation = rotation }
 
             var drawnRadioGroups = Set<String>()
-            for annotation in widgets where annotation.widgetFieldType != .text {
+            for annotation in visible {
                 guard shouldDraw(annotation, drawnRadioGroups: &drawnRadioGroups) else { continue }
                 drawFlattenedValue(for: annotation, in: context)
             }
@@ -268,20 +303,26 @@ enum PDFFormSupport {
             throw FormError.invalidPDF
         }
         try restorePageDetails(from: document, to: flattenedDocument)
-        guard let flattenedData = PDFSerializer.data(from: flattenedDocument) else {
+        // PDFKit may leave an in-use xref entry at byte zero after removing widgets.
+        guard let serialized = PDFSerializer.data(from: flattenedDocument),
+              let flattenedData = QPDFService.repaired(serialized) else {
             throw FormError.invalidPDF
         }
         return flattenedData
     }
 
-    static func apply(_ override: PDFFormValueOverride, to annotation: PDFAnnotation) {
-        if annotation.widgetFieldType == .button {
-            annotation.buttonWidgetState = override.buttonIsOn ? .onState : .offState
-        } else {
-            if annotation.widgetFieldType == .text, annotation.widgetStringValue != override.stringValue {
-                annotation.removeValue(forAnnotationKey: .appearanceDictionary)
+    static func apply(_ changes: [(PDFFormValueOverride, PDFAnnotation)]) {
+        // Clearing a sibling after selecting a radio button clears the parent's /V too.
+        for (field, widget) in changes {
+            if field.buttonType != nil {
+                if !field.buttonIsOn { widget.buttonWidgetState = .offState }
+            } else {
+                widget.removeValue(forAnnotationKey: .appearanceDictionary)
+                widget.widgetStringValue = field.stringValue
             }
-            annotation.widgetStringValue = override.stringValue
+        }
+        for (field, widget) in changes where field.buttonType != nil && field.buttonIsOn {
+            widget.buttonWidgetState = .onState
         }
     }
 
@@ -291,6 +332,10 @@ enum PDFFormSupport {
         if annotation.widgetFieldType == .button {
             guard override.buttonType == annotation.widgetControlType,
                   override.onState == annotation.buttonWidgetStateString else { return false }
+        }
+        if override.isChoice {
+            guard override.choiceLabels == annotation.choices,
+                  override.choiceValues == annotation.singleChoiceValues else { return false }
         }
         let lhs = override.bounds.standardized
         let rhs = annotation.bounds.standardized
@@ -305,6 +350,9 @@ enum PDFFormSupport {
         if annotation.widgetFieldType == .button {
             return annotation.buttonWidgetState == .onState ? "On" : "Off"
         }
+        if annotation.widgetFieldType == .choice,
+           let value = annotation.formAnswer, let index = annotation.singleChoiceValues?.firstIndex(of: value),
+           let labels = annotation.choices { return labels[index] }
         return annotation.widgetStringValue ?? annotation.contents ?? ""
     }
 
@@ -392,11 +440,6 @@ enum PDFFormSupport {
         return [kCGPDFContextMediaBox as String: boxData] as CFDictionary
     }
 
-    private static func containsUnsupportedDynamicFeatures(in document: PDFDocument) -> Bool {
-        guard let data = document.dataRepresentation() else { return false }
-        return containsUnsupportedDynamicFeatures(in: data)
-    }
-
     private static let unsupportedDynamicFormMarkers = [
         Data("/XFA".utf8),
         Data("/JavaScript".utf8),
@@ -405,8 +448,36 @@ enum PDFFormSupport {
 }
 
 extension PDFAnnotation {
+    /// PDFKit's shouldDisplay can still be true for /Hidden and /NoView annotations.
+    var isVisibleFormField: Bool {
+        let flags = (value(forAnnotationKey: .flags) as? NSNumber)?.intValue ?? 0
+        return shouldDisplay && flags & (1 | 2 | 32) == 0
+    }
+
+    var isSelectionButton: Bool {
+        widgetFieldType == .button
+            && (widgetControlType == .checkBoxControl || widgetControlType == .radioButtonControl)
+    }
+
+    var singleChoiceValues: [String]? {
+        guard widgetFieldType == .choice, let choices, !choices.isEmpty else { return nil }
+        let flags = (value(forAnnotationKey: .widgetFieldFlags) as? NSNumber)?.intValue ?? 0
+        guard flags & (1 << 21) == 0 else { return nil } // MultiSelect uses an array of values.
+        let tokens = values.flatMap { $0.isEmpty ? nil : $0 } ?? choices
+        guard choices.count == tokens.count, Set(tokens).count == tokens.count else { return nil }
+        return tokens
+    }
+
+    var formAnswer: String? {
+        guard let values = singleChoiceValues, let labels = choices else { return widgetStringValue }
+        let token = value(forAnnotationKey: .widgetValue) as? String ?? widgetStringValue ?? ""
+        if values.contains(token) || token.isEmpty { return token }
+        guard let index = labels.firstIndex(of: token), labels.lastIndex(of: token) == index else { return token }
+        return values[index]
+    }
+
     var isSupportedFormAnswer: Bool {
-        widgetFieldType == .text || (widgetFieldType == .button && widgetControlType == .checkBoxControl)
+        widgetFieldType == .text || isSelectionButton || singleChoiceValues != nil
     }
 
     var isPDFWidget: Bool {

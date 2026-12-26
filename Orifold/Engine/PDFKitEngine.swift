@@ -46,7 +46,6 @@ final class PDFKitEngine: PDFEngine {
     /// its pages are then independent objects that were never inserted anywhere else, so
     /// they can be moved into `combined` directly with no sharing risk and no data loss.
     func concatenate(documents: [(MemberDocument, PDFDocument)], includeBanners: Bool = true) -> PDFDocument {
-        if includeBanners { PDFFormSupport.separateMemberFields(documents) }
         let combined = PDFDocument()
         var insertIndex = 0
         for (member, pdf) in documents {

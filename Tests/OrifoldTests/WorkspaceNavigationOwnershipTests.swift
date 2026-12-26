@@ -368,40 +368,142 @@ final class WorkspaceNavigationOwnershipTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [unrelated], timeout: 0.01), .completed)
     }
 
-    func testTabToCheckboxThenDeleteLeavesPreviousPageNoteIntact() throws {
-        let (vm, note, _) = try makeWorkspace()
+    private var saveFocusedForm: (() -> Void)?
+
+    @objc private func saveFromMenu(_ sender: NSMenuItem) {
+        saveFocusedForm?()
+    }
+
+    private func key(_ code: UInt16, _ text: String, in window: NSWindow,
+                     _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code
+        ))
+    }
+
+    func testReaderModeTabTypingAndImmediateKeyboardSaveKeepLastKeyAndNote() throws {
+        let (model, note, _) = try makeWorkspace()
         let page = try XCTUnwrap(note.page)
-        let second = try XCTUnwrap(vm.loadedPDFs.first?.1.page(at: 1))
+        let field = PDFAnnotation(bounds: CGRect(x: 60, y: 320, width: 220, height: 32),
+                                  forType: .widget, withProperties: nil)
+        field.widgetFieldType = .text
+        field.fieldName = "Response"
+        field.widgetStringValue = "Initial"
+        page.addAnnotation(field)
+        model.isReaderMode = true
+        model.rebuild()
+        let host = NSHostingView(rootView: PDFViewRepresentable(viewModel: model))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 640, height: 780),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil; saveFocusedForm = nil }
+        host.layoutSubtreeIfNeeded()
+        let canvas = try XCTUnwrap(descendant(OrifoldPDFView.self, in: host))
+        canvas.go(to: page)
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        model.selectedAnnotation = note
+        let menu = NSMenu()
+        let item = menu.addItem(withTitle: "Save", action: #selector(saveFromMenu(_:)), keyEquivalent: "s")
+        item.target = self
+        var saved: FileWrapper?
+        saveFocusedForm = {
+            do {
+                let snapshot = try model.document.snapshot(contentType: .pdf)
+                saved = try model.document.savedFileWrapper(from: snapshot)
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        window.sendEvent(try key(48, "\t", in: window))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertTrue(editor.isDescendant(of: canvas))
+        editor.selectAll(nil)
+        window.sendEvent(try key(40, "k", in: window))
+        window.sendEvent(try key(6, "z", in: window))
+        window.sendEvent(try key(51, "\u{7f}", in: window))
+        window.sendEvent(try key(16, "y", in: window))
+        XCTAssertTrue(menu.performKeyEquivalent(with: try key(1, "s", in: window, .command)))
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertTrue(page.annotations.contains { $0 === note })
+        let bytes = try XCTUnwrap(saved?.regularFileContents)
+        let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+        XCTAssertEqual(PDFFormSupport.supportedAnswers(in: pdf).first?.stringValue, "ky")
+        let release = window.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: false)
+        XCTAssertNil(release)
+    }
+
+    func testTabToCheckboxThenDeleteLeavesPreviousPageNoteIntact() throws {
+        let (model, note, undo) = try makeWorkspace()
+        let page = try XCTUnwrap(note.page)
+        let second = try XCTUnwrap(model.loadedPDFs.first?.1.page(at: 1))
         let checkbox = PDFAnnotation(bounds: NSRect(x: 24, y: 50, width: 20, height: 20),
                                      forType: .widget, withProperties: nil)
         checkbox.widgetFieldType = .button
         checkbox.widgetControlType = .checkBoxControl
         checkbox.fieldName = "Fictional consent"
         second.addAnnotation(checkbox)
-        vm.formSummary = PDFFormSupport.scan(documents: vm.loadedPDFs, pageOrder: vm.document.workspace.pageOrder)
-        XCTAssertTrue(vm.hasFillableFormFields)
-        let host = NSHostingView(rootView: PDFViewRepresentable(viewModel: vm))
+        let text = PDFAnnotation(bounds: CGRect(x: 50, y: 290, width: 160, height: 30),
+                                 forType: .widget, withProperties: nil)
+        text.widgetFieldType = .text
+        text.fieldName = "Comments"
+        page.addAnnotation(text)
+        model.rebuild()
+        XCTAssertTrue(model.hasFillableFormFields)
+        let host = NSHostingView(rootView: PDFViewRepresentable(viewModel: model))
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 640),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         let canvas = try XCTUnwrap(descendant(OrifoldPDFView.self, in: host))
-        func press(_ code: UInt16, _ text: String) throws {
-            let event = try XCTUnwrap(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code
-            ))
-            canvas.keyDown(with: event)
-        }
-        NotificationCenter.default.postWorkspaceCommand(.orifoldJumpToAnnotation, to: vm, payload: note)
-        XCTAssertTrue(vm.selectedAnnotation === note)
+        NotificationCenter.default.postWorkspaceCommand(.orifoldJumpToAnnotation, to: model, payload: note)
+        XCTAssertTrue(model.selectedAnnotation === note)
         XCTAssertTrue(window.firstResponder === canvas)
-        try press(48, "\t")
-        XCTAssertEqual(vm.selectedFormFieldIndex, 0)
-        XCTAssertNil(vm.selectedAnnotation)
-        try press(51, "\u{7f}")
+        window.sendEvent(try key(48, "\t", in: window))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(window.firstResponder is NSTextView)
+        NSApp.sendEvent(try key(48, "\u{19}", in: window, .shift))
+        XCTAssertEqual(model.selectedFormFieldIndex, 1)
+        XCTAssertNil(model.selectedAnnotation)
+        XCTAssertTrue(window.firstResponder === canvas)
+        window.sendEvent(try key(49, " ", in: window))
+        XCTAssertEqual(checkbox.buttonWidgetState, .onState)
+        undo.undo()
+        XCTAssertEqual(checkbox.buttonWidgetState, .offState)
+        window.sendEvent(try key(51, "\u{7f}", in: window))
         XCTAssertTrue(page.annotations.contains { $0 === note })
         XCTAssertTrue(second.annotations.contains { $0 === checkbox })
+    }
+
+    func testOverlappingOrDetachedFormTargetsNeverReceiveDeferredTextFocus() throws {
+        let (model, note, _) = try makeWorkspace()
+        let page = try XCTUnwrap(note.page)
+        let bounds = CGRect(x: 50, y: 290, width: 160, height: 30)
+        let fields = ["First", "Second"].map { name in
+            let field = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
+            field.widgetFieldType = .text
+            field.fieldName = name
+            page.addAnnotation(field)
+            return field
+        }
+        model.rebuild()
+        let host = NSHostingView(rootView: PDFViewRepresentable(viewModel: model))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 640),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let canvas = try XCTUnwrap(descendant(OrifoldPDFView.self, in: host))
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        model.selectNextFormField()
+        XCTAssertNil(canvas.keyboardWidget)
+        page.removeAnnotation(fields[1])
+        model.rebuild()
+        model.selectNextFormField()
+        XCTAssertTrue(canvas.keyboardWidget === fields[0])
+        page.removeAnnotation(fields[0])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(window.firstResponder === canvas)
     }
 
     func testSelectedNoteDeletionUndoAndRedoResolveCurrentPageAfterEachStructuralRestore() throws {

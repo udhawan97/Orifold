@@ -1601,6 +1601,18 @@ final class WorkspaceViewModel {
         var member = MemberDocument(displayName: name, sourcePDFRef: url.lastPathComponent)
         let refs = (0..<pdf.pageCount).map { i in PageRef(memberDocId: member.id, sourcePageIndex: i) }
         member.pageRefs = refs.map(\.id)
+        // Validate name collisions before changing workspace membership or page order.
+        var incoming = pdf
+        if !loadedPDFs.isEmpty, !PDFFormSupport.supportedAnswers(in: pdf).isEmpty {
+            var candidates = loadedPDFs + [(member, pdf)]
+            do {
+                try PDFFormSupport.separateMemberFields(&candidates)
+                incoming = candidates[loadedPDFs.count].1
+            } catch {
+                importError = ImportError(fileName: url.lastPathComponent, message: error.localizedDescription)
+                return nil
+            }
+        }
         if document.workspace.title == "Untitled Workspace", document.workspace.documents.isEmpty, !name.isEmpty {
             document.workspace.title = name
         }
@@ -1634,7 +1646,7 @@ final class WorkspaceViewModel {
         }
         originalMemberPDFData[member.id] = data
         memberSourceURLs[member.id] = url
-        loadedPDFs.append((member, pdf))
+        loadedPDFs.append((member, incoming))
         syncLoadedPDFsOrder()
         PetBuddyHook.trigger(.addFile)
         if let importPosition {
@@ -1686,6 +1698,12 @@ final class WorkspaceViewModel {
             MainActor.assumeIsolated {
                 if let readAloud = _readAloud, readAloud.isActive { readAloud.stop() }
             }
+        }
+        do {
+            try PDFFormSupport.separateMemberFields(&loadedPDFs)
+        } catch {
+            editingStatus = .warning(error.localizedDescription)
+            return
         }
         combinedPDF = engine.concatenate(documents: loadedPDFs, includeBanners: true)
         // Derived from member BYTES, which several paths replace wholesale without
@@ -2100,7 +2118,7 @@ final class WorkspaceViewModel {
     private func currentPDFData() -> [UUID: Data] {
         var result: [UUID: Data] = [:]
         for (member, pdf) in loadedPDFs {
-            if let data = PDFSerializer.data(from: pdf) {
+            if let data = PDFFormSupport.serializedMemberData(from: pdf) {
                 // PDFKit can serialize a long-held document's outline destinations one
                 // page late. Order snapshots feed Undo/Redo back into `loadedPDFs`, so a
                 // shifted snapshot would make a later bookmark split target the wrong
@@ -2124,6 +2142,7 @@ final class WorkspaceViewModel {
             guard let data = document.memberPDFData[member.id] else {
                 throw PDFKitEngine.ExportAssemblyError.unreadableMember(member.displayName)
             }
+            guard QPDFService.canSerializeFormCatalog(in: data) else { throw PDFFormSupport.FormError.unmatchedAnswers }
             attachments[member.id] = try AttachmentsService.capture(in: data)
         }
         try validateFormPageOwnership()
@@ -3143,7 +3162,8 @@ final class WorkspaceViewModel {
     }
 
     private func refreshFormSummary() {
-        formSummary = PDFFormSupport.scan(documents: loadedPDFs, pageOrder: document.workspace.pageOrder)
+        formSummary = PDFFormSupport.scan(documents: loadedPDFs, pageOrder: document.workspace.pageOrder,
+                                          memberData: document.memberPDFData)
         if !formSummary.containsForm {
             selectedFormFieldIndex = nil
             highlightFormFields = false
@@ -3215,18 +3235,49 @@ final class WorkspaceViewModel {
         guard canPerformMutatingAction(), formSummary.containsForm else { return }
         var cleared: [UUID: [PDFFormValueOverride]] = [:]
         for (member, pdf) in loadedPDFs {
-            for var field in PDFFormSupport.valueOverrides(in: pdf) {
+            let fields = PDFFormSupport.valueOverrides(in: pdf)
+            let protected = Set(fields.filter { $0.isProtected || !$0.isSupportedAnswer }.compactMap(\.fieldName))
+            for var field in fields where field.isSupportedAnswer && !field.isProtected {
+                if let name = field.fieldName, protected.contains(name) { continue }
                 field.buttonIsOn = false
                 field.stringValue = ""
                 cleared[member.id, default: []].append(field)
             }
         }
-        applyFormReset(cleared)
+        applyFormChanges(cleared, action: L10n.string("readingCanvas.formBar.resetForm.button"))
+    }
+
+    func activateFormWidget(_ widget: PDFAnnotation, step: Int) {
+        guard canPerformMutatingAction(), ownsAnnotation(widget), let page = widget.page,
+              let ref = pageRef(for: page, in: combinedPDF),
+              let (member, pdf) = loadedPDFs.first(where: { $0.0.id == ref.memberDocId }),
+              let local = member.pageRefs.firstIndex(of: ref.id), pdf.page(at: local) === page else { return }
+        let fields = PDFFormSupport.valueOverrides(in: pdf)
+        var edits = fields.filter { field in
+            if let name = widget.fieldName, !name.isEmpty { return field.fieldName == name }
+            return field.pageIndex == local && field.bounds == widget.bounds
+        }
+        guard !edits.isEmpty, edits.allSatisfy({ !$0.isProtected && $0.isSupportedAnswer }),
+              let current = edits.firstIndex(where: { $0.pageIndex == local && $0.bounds == widget.bounds })
+        else { return }
+        if step == 0, widget.isSelectionButton {
+            let radio = widget.widgetControlType == .radioButtonControl
+            guard edits.allSatisfy({ $0.buttonType == widget.widgetControlType }) else { return }
+            for index in edits.indices {
+                edits[index].buttonIsOn = radio ? index == current : widget.buttonWidgetState != .onState
+            }
+        } else if step != 0, let values = widget.singleChoiceValues {
+            guard edits.allSatisfy({ $0.choiceValues == values && $0.choiceLabels == widget.choices }) else { return }
+            let old = values.firstIndex(of: widget.formAnswer ?? "") ?? (step > 0 ? -1 : values.count)
+            guard values.indices.contains(old + step) else { return }
+            for index in edits.indices { edits[index].stringValue = values[old + step] }
+        } else { return }
+        applyFormChanges([member.id: edits], action: L10n.string("undo.fillForm"))
     }
 
     /// Imports do not add an undo step. Restoring a workspace snapshot here would
     /// discard documents added after Reset, including their unsaved answers.
-    private func applyFormReset(_ answers: [UUID: [PDFFormValueOverride]]) {
+    private func applyFormChanges(_ answers: [UUID: [PDFFormValueOverride]], action: String) {
         var inverse: [UUID: [PDFFormValueOverride]] = [:]
         var changes: [(PDFFormValueOverride, PDFAnnotation)] = []
         do {
@@ -3235,10 +3286,13 @@ final class WorkspaceViewModel {
                 guard let pdf = loadedPDFs.first(where: { $0.0.id == id })?.1 else {
                     throw PDFFormSupport.FormError.unmatchedAnswers
                 }
-                for (field, widget) in try PDFFormSupport.answerChanges(fields, in: pdf, scope: .reset) {
+                for (field, widget) in try PDFFormSupport.answerChanges(fields, in: pdf, scope: .edit) {
+                    guard !widget.isReadOnly, widget.isVisibleFormField else {
+                        throw PDFFormSupport.FormError.unmatchedAnswers
+                    }
                     var previous = field
                     previous.buttonIsOn = widget.buttonWidgetState == .onState
-                    previous.stringValue = widget.widgetStringValue
+                    previous.stringValue = widget.formAnswer
                     inverse[id, default: []].append(previous)
                     changes.append((field, widget))
                 }
@@ -3248,14 +3302,16 @@ final class WorkspaceViewModel {
             return
         }
         guard !changes.isEmpty else { return }
-        for (field, widget) in changes { PDFFormSupport.apply(field, to: widget) }
+        PDFFormSupport.apply(changes)
         markAnnotationsModified()
         refreshFormSummary()
-        undoManager?.registerUndo(withTarget: self) { [inverse] model in
-            guard model.canPerformUndoMutation() else { return }
-            model.applyFormReset(inverse)
+        registerIsolatedUndo {
+            undoManager?.registerUndo(withTarget: self) { [inverse] model in
+                guard model.canPerformUndoMutation() else { return }
+                model.applyFormChanges(inverse, action: action)
+            }
+            undoManager?.setActionName(action)
         }
-        undoManager?.setActionName("Reset form")
     }
 
     // MARK: - Searchable scans
